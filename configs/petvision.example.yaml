@@ -1,0 +1,109 @@
+# PetVision 无密钥示例配置
+# 使用方式：复制到 private/petvision.local.yaml 后按需调整（private/ 已在 .gitignore 中排除）
+# 注意：切勿在本示例文件中填写米家账号、密码、Token、设备 ID 或真实家庭局域网具体 IP
+
+# 视频输入源配置（同一流水线同时支持本地视频文件与本机 go2rtc RTSP 流）
+source:
+  # 输入类型：file（本地视频文件）或 rtsp（实时 RTSP 流）
+  kind: rtsp
+  # 示例：本机 go2rtc 转发的小米摄像头流；离线测试时改为本地视频文件路径
+  uri: "rtsp://127.0.0.1:8554/petcam"
+  # RTSP 传输协议：默认强制 TCP，降低局域网丢包花屏概率
+  rtsp_transport: "tcp"
+  # 分析抽样帧率（每秒处理 2 帧，兼顾 NAS 低 CPU/低内存占用与响应速度）
+  sample_fps: 2.0
+  # 分析帧最大宽度（默认 960；实机 2960x1666 500 万像素即时等比降采样至 960x540，单帧内存直降 9 倍+）
+  analysis_max_width: 960
+  # HEVC 中途接入等待首个 IDR 关键帧的平滑宽限时间（秒），期间空帧不误计为断流
+  hevc_keyframe_grace_s: 5.0
+  # 实时流记录使用的时区
+  timezone: "Asia/Shanghai"
+  # 实时流连续无有效帧超过该秒数视为断流（秒）
+  stall_timeout_s: 8.0
+  # 断流自动重连初始退避时间（秒）
+  reconnect_initial_delay_s: 1.0
+  # 断流自动重连最大退避时间（秒）
+  reconnect_max_delay_s: 30.0
+  # 最大重连次数（0 表示实时模式持续重试；离线测试可设为有限次数）
+  max_reconnect_attempts: 0
+
+# 目标检测配置（轻量 CPU 推理，默认使用 YOLOX-tiny ONNX）
+detector:
+  # 可选值：yolox_onnx（真实视觉模型）或 replay（带时间戳标注框回放，用于回归测试）
+  backend: "yolox_onnx"
+  # 模型相对路径（由 scripts/download_model.py 下载到 models/）
+  model_path: "models/yolox_tiny.onnx"
+  # 模型输入尺寸 [宽, 高]
+  input_size: [416, 416]
+  # 确认猫/狗的置信度阈值
+  score_threshold: 0.35
+  # 疑似动物但置信度不足时的兜底阈值（高于此值且低于 score_threshold 可保留 unknown）
+  unknown_threshold: 0.22
+  # 非极大值抑制阈值
+  nms_threshold: 0.45
+  # ONNX Runtime CPU 线程数（控制 N5105 负载与内存占用）
+  num_threads: 2
+  # 画面模糊或置信度不足时是否保留 unknown 类别
+  keep_unknown: true
+
+# 固定机位食盆区域配置（归一化坐标 0.0 ~ 1.0，顺时针或逆时针多边形顶点）
+zone:
+  name: "food_bowl"
+  polygon:
+    - [0.20, 0.45]
+    - [0.80, 0.45]
+    - [0.80, 0.95]
+    - [0.20, 0.95]
+  # 机位大幅移动检测：检测到云台转动/机位被碰歪时暂停区域统计并告警提示重画区域
+  camera_shift:
+    enabled: true
+    # 灰度像素绝对差阈值（0~255）
+    pixel_diff_threshold: 30.0
+    # 画面变化像素占比阈值（0.0~1.0）；全局大幅偏移通常 > 0.45，单只宠物走入一般 < 0.30
+    changed_ratio_threshold: 0.45
+    # 连续触发帧数，防止瞬时闪光误报
+    consecutive_frames: 2
+
+# 事件合并规则（严格对应交接文档第 6 节）
+events:
+  # 持续在区域内达到该秒数才确认一次到访（停留不足 3 秒如 2 秒路过不记）
+  confirm_seconds: 3.0
+  # 连续离开区域达到该秒数才结算关闭事件（短暂遮挡如 5 秒不拆分）
+  leave_seconds: 10.0
+
+# 10 秒无声复核片段截取配置
+clips:
+  enabled: true
+  # 片段保存目录（相对工作区路径，只管理本目录内由 PetVision 生成的文件）
+  dir: "data/clips"
+  # 目标片段时长（秒）
+  duration_s: 10.0
+  # 事件确认时间点向前预留的秒数（仅本地离线视频精确定位或环形缓存可用时生效）
+  pre_roll_s: 2.0
+  # 强制关闭音频（对应 FFmpeg -an，保护家庭语音隐私）
+  disable_audio: true
+  # 导出 H.264 浏览器复核短片的最大宽度（默认 1280，实机 2960x1666 自动缩放至 1280x720，防止 HEVC 浏览器黑屏）
+  max_width: 1280
+  # libx264 编码速度档位（N5105 推荐 ultrafast，兼顾低延迟与低 CPU 占用）
+  preset: "ultrafast"
+  # libx264 恒定质量系数（默认 26，体积小巧且清晰可读）
+  crf: 26
+
+# 片段保留与自动清理策略（仅清理清单内由 PetVision 生成的文件）
+retention:
+  # 最长保留天数
+  max_days: 7
+  # 片段目录总容量上限（MB）
+  max_total_mb: 500
+  # 清单文件名（位于 clips.dir 下，确保绝不误删外部文件）
+  manifest_name: ".petvision_manifest.json"
+
+# 本地记录存储配置（只保存相对路径）
+storage:
+  sqlite_path: "data/petvision.db"
+  jsonl_path: "data/events.jsonl"
+
+# 本地 Web 复核界面配置（默认仅监听本机回环地址，禁止暴露到公网）
+review_web:
+  host: "127.0.0.1"
+  port: 8765

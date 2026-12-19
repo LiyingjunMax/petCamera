@@ -1,0 +1,11 @@
+flatbuffers==26.12.11
+iniconfig==2.3.1
+numpy==2.4.6
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95
+packaging==26.4
+pluggy==1.7.0
+protobuf==7.37.0
+pygments==2.21.0
+pytest==9.2.0
+pyyaml==6.0.5

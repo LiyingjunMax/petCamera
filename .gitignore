@@ -1,0 +1,80 @@
+# === PetVision 隐私与安全排除清单 ===
+# 严禁将真实凭据、令牌、设备 ID、完整流地址、家庭影像、日志与本地数据库纳入版本控制
+
+# 本地私有配置与凭据目录
+private/
+*.local.*
+*.secret.*
+.env
+.env.*
+go2rtc.yaml
+configs/petvision.yaml
+configs/go2rtc.yaml
+*.key
+*.pem
+*.cookie
+*.cookies
+*.token
+*.bak
+*.bak.*
+
+# 运行时数据、日志、数据库、音频与视频片段
+data/
+clips/
+logs/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite*
+*.jsonl
+*.log
+*.mkv
+*.mp4
+*.avi
+*.mov
+*.ts
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.wav
+*.mp3
+*.aac
+*.m4a
+*.ogg
+*.flac
+
+# 本地下载的可执行文件与模型权重
+bin/
+models/
+*.onnx
+*.onnx.part
+*.pt
+*.pth
+*.tmp
+*.part
+
+# Python 虚拟环境与构建缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+.coverage
+htmlcov/
+
+# 编辑器与操作系统临时文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

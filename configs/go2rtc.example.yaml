@@ -1,0 +1,21 @@
+# go2rtc 无密钥示例配置（严格仅监听本机回环地址 127.0.0.1）
+# 使用说明：
+# 1. 请勿直接向本文件写入米家账号或令牌；使用 scripts/start_go2rtc_local.sh 或 .ps1
+#    在本地私有目录（private/go2rtc/go2rtc.yaml 或 %LOCALAPPDATA%\PetVision\go2rtc.yaml）
+#    安全生成/合并实际配置。
+# 2. 启动 go2rtc 后，在浏览器打开 http://127.0.0.1:1984/，通过 Add -> Xiaomi 登录授权，
+#    选择对应地区与小米摄像头（外壳型号 MJSXJ15CM），保存流名称为 petcam。
+# 3. 验证地址：rtsp://127.0.0.1:8554/petcam
+
+api:
+  # HTTP 管理界面仅限本机访问（NAS 上可通过 SSH 端口转发访问）
+  listen: "127.0.0.1:1984"
+
+rtsp:
+  # RTSP 服务仅限本机访问，不对外暴露 0.0.0.0
+  listen: "127.0.0.1:8554"
+
+# streams 节点由主人在本机 Web 界面完成 Add -> Xiaomi 后自动写入私有配置文件
+# streams:
+#   petcam:
+#     - xiaomi://...  # 请勿将真实流地址复制到仓库或聊天记录中
