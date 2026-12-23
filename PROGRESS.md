@@ -1,6 +1,6 @@
 # PetVision 项目研发进度与验收证据台账
 
-最后更新：2026-12-19 ｜ 当前阶段：**PV-02 已在绿联 NAS 端完成小米 `MJSXJ15CM`（`chuangmi.camera.069a01`）真机接管、10 秒无声片段重解码、30 秒 `soak-test --verify-restart` 重连与 25 秒真机实时流 `resident-run` 负载实测**；本地 `go2rtc`（`127.0.0.1:1984/8554`）与可视化食盆标定页（`127.0.0.1:8765/calibrate`）已常驻就绪，待完成真实食盆区域标定后启动 **PV-06 24 小时真机常驻试跑**
+最后更新：2026-12-24 ｜ 当前阶段：**RTSP 短片轻量前置环形缓冲改造与真机短片校验完成**；新增 `FrameRingBuffer` + `ClipCaptureSession` + `FFmpeg image2pipe` 无声 H.264 `yuv420p` 导出链路，复用主采集循环已解码的 `960x540` JPEG 帧（默认 `12s / 5fps / Q80 / 24 MiB` 硬上限），真机 `rtsp://127.0.0.1:8554/petcam` 18s 临时验证导出 10.0s（50 帧）短片，首帧亮度/方差 `mean=82.77 / std=68.50` 无灰屏，峰值缓冲占用仅 `1.75 MiB`
 
 > **证据分级纪律**（严格遵循交接文档第 4 节）：
 > - `模拟输入通过`：合成视频/测试源或带时间戳标注框回放通过，不等同于真机模型准确率或真机稳定性；
@@ -15,11 +15,80 @@
 | 编号 | 任务名称 | 当前状态 | 证据级别 |
 |---|---|---|---|
 | PV-01 | 开发环境、局域网与硬件解码能力核查 | 已完成 | 本机实测通过 |
-| PV-02 | 小米 `MJSXJ15CM` 单路取流（`petcam`）与 30 分钟稳定性/重启压测 | **Windows + 绿联 NAS 真机基础取流与主动重启重连通过** / 30 分钟长稳待并入 24h 常驻 | **Windows & NAS 真机 10s 基础取流 + 30s 连续取流 + 主动重启重连通过** / **异常断流自动重连与 24h 长稳待验证** |
-| PV-03 | 统一视频采集程序（本地视频 + RTSP TCP + 5MP 即时降采样 + HEVC 首帧宽限） | 已完成 | 模拟输入通过 / 离线视频通过（含 5MP HEVC）/ **NAS 真机 30s 实时流与重启重连通过** / **24h 长稳待验证** |
-| PV-04 | 猫狗检测、可视化食盆区域标定、机位偏移告警与事件合并 | 已完成（含 Web 可视化标定与底边中点预览） | 模拟输入通过（7/7）/ 离线视频通过（含 5MP HEVC 真实 YOLOX-tiny）/ **真机实拍准确率待验证** |
-| PV-05 | SQLite/JSONL 存储、CLI 查询打标与本地 Web 复核台（含 H.264 浏览器无黑屏短片） | 已完成 | 离线视频与本地 HTTP 接口实测通过（H.264 `yuv420p` 零音轨核验通过） |
-| PV-06 | 绿联 NAS 常驻运行监控与 24 小时试跑评估 | **25s 真机实时流负载实测通过**，待食盆标定后启动 24h 试跑 | 离线 5MP HEVC 闭环 + **NAS 真机 25s 实时流负载实测通过** / **24h 真机试跑待验证** |
+| PV-02 | 小米 `MJSXJ15CM` 单路取流（`petcam`）与长时稳定性/重连压测 | **已完成（Windows + 绿联 NAS 真机 24h 连续取流与断流自动重连通过）** | **真机通过**（10s 基础取流 + 主动重启重连 + 24h 连续取流与 1/1 真实断流自动恢复） |
+| PV-03 | 统一视频采集程序（本地视频 + RTSP TCP + 5MP 即时降采样 + HEVC 首帧宽限） | **已完成** | 模拟输入通过 / 离线视频通过 / **NAS 真机 24h 连续采集（138 万帧）与断流自动恢复通过** |
+| PV-04 | 猫狗检测、可视化食盆区域标定、机位偏移告警与事件合并 | 已完成（待优化机位偏移触发后的自动恢复与真实宠物召回） | 模拟输入通过（7/7）/ 离线视频通过 / **真机 24h 再次触发 `camera_shift`（82.9%）永久暂停，真实多宠召回待调优** |
+| PV-05 | SQLite/JSONL 存储、CLI 查询打标与本地 Web 复核台（含 H.264 浏览器无黑屏短片与 RTSP 前置环形缓冲） | 已完成 | 离线视频与本地 HTTP 接口实测通过 + **真机 RTSP 前置环形缓冲短片导出实测通过（H.264 `yuv420p` 零音轨、首帧无灰屏）** |
+| PV-06 | 绿联 NAS 常驻运行监控与 24 小时试跑评估 | **已完成（24 小时真机常驻负载与磁盘评估通过）** | **NAS 真机 24 小时常驻试跑通过**（`86400.15s`，RSS 均值 `217.58 MiB` / 峰值 `287.28 MiB`） |
+
+---
+
+## 本轮新增 RTSP 前置环形缓冲改造与验证（2026-12-24 第八轮）
+
+- **问题根因与改造方案**：
+  - 此前 RTSP 模式下事件确认时临时新开 `ffmpeg -i rtsp://127.0.0.1:8554/petcam` 向后录制 10 秒，一方面因 HEVC 实时流首个 IDR 到来前解码残帧导致片头灰屏，另一方面对 3～5 秒短停留宠物存在滞后空盆问题。
+  - 新增 `FrameRingBuffer` 与 `ClipCaptureSession`（`src/petvision/clips.py`），在 `VideoStreamReader._iter_rtsp_events()`（`src/petvision/stream.py`）中复用主流程已正常解码且越过 HEVC 首帧空读宽限的帧，按 `ring_buffer_fps`（默认 `5.0`）与 `ring_buffer_max_width`（默认 `960`，与 `analysis_max_width` 同宽时零重复缩放）压缩为轻量 JPEG 字节帧写入环形缓冲。
+  - `PetVisionPipeline`（`src/petvision/pipeline.py`）与 `ResidentMonitor`（`src/petvision/telemetry.py`）在事件确认瞬间于主循环 O(N) 浅拷贝锁定 `first_seen_s - pre_roll_s` 起始的前置帧并订阅后续帧，由后台 `ThreadPoolExecutor` 等待凑足 `duration_s=10s`（或优雅退出时 `ring_buffer.close()` 立即唤醒），经 `ClipRecorder.capture_clip_from_frames()` 管道（`ffmpeg -f image2pipe -vcodec mjpeg`）原子编码为 `libx264` + `-pix_fmt yuv420p` + `-movflags +faststart` + `-an` 无声 MP4，保持 `RetentionManager` 登记/清理、`EventStore.update_clip_path()` 原子回填及离线文件模式 `-ss` 原有行为兼容。
+  - 同步更新 `src/petvision/config.py` 与 `configs/petvision.example.yaml` 新增 `clips.ring_buffer_*` 默认配置，向后兼容现有 `private/petvision.local.yaml`。
+- **内存预算与硬上限（兼顾 8 GiB NAS `earlyoom` 约束）**：
+  - 默认配置：`ring_buffer_seconds=12.0`、`ring_buffer_fps=5.0`（上限 `62` 帧）、`ring_buffer_max_width=960`（`960x540`）、`ring_buffer_jpeg_quality=80`、`ring_buffer_max_mb=24.0`（时长/帧数/字节数三重淘汰）。
+  - 实机 `960x540` JPEG Q80 单帧实测约 `36.0~36.2 KiB`（白天复杂彩色场景估算 `70~120 KiB`）；12 秒缓冲典型占用约 `2~7 MiB`，即使极端高纹理场景也由 `24 MiB` 硬上限截断；导出会话与主缓冲零拷贝共享不可变 `bytes` 对象，计入最多 2 路并发后台导出后缓冲链路总峰值内存稳定控制在 `30 MiB` 以内。
+- **HEVC 解码线程上限优化（解决高核数主机 RSS 暴涨）**：
+  - **根因**：此前 `default_capture_factory` 未限制 OpenCV/FFmpeg 解码线程，在 16 核 `AMD Ryzen 7 PRO 8845HS` 主机上 FFmpeg HEVC 默认启动 16 路帧级解码线程（每线程维护 `2960x1666` 参考帧缓存），导致 `test_hevc_2960x1666_10_6fps_resident_run_full_pipeline_and_h264_clips` 实测 `rss_peak_mib` 升至 `492.50 MiB`（`rss_avg_mib=380.06 MiB`），超出 `350 MiB` 低内存约束；同步核实 `OPENCV_FFMPEG_CAPTURE_OPTIONS="threads;2"` 仅作用于解复用层，对解码线程无效。
+  - **修复**：在 `SourceConfig`（`src/petvision/config.py`）与 `configs/petvision.example.yaml` 新增 `source.decode_threads`（默认 `2`，`0` 表示不限），`default_capture_factory`（`src/petvision/stream.py`）通过 `cv2.VideoCapture(..., cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, decode_threads])` 对文件与 RTSP 流统一生效。
+  - **实测效果**：16 核主机运行 22 秒 `hevc 2960x1666 @ 10.6 fps` 全链路闭环，`rss_peak_mib` 由 `492.50 MiB` 降至 **`291.57 MiB`**（`rss_avg_mib` 由 `380.06 MiB` 降至 `235.72 MiB`，直降 ~201 MiB），耗时 `3.78s`（约 5.8x 实时速度，解码 234 帧、抽样 39 帧、确认 3 条事件）；真机 `rtsp://127.0.0.1:8554/petcam` 核验 `CAP_PROP_N_THREADS=2.0` 正常解码 `2960x1666`。
+- **测试与真机短片验收证据**：
+  - **针对性单测**（`.venv/bin/pytest -v tests/test_clip_ring_buffer.py tests/test_config_and_env.py tests/test_stream.py tests/test_resident_telemetry.py`）：覆盖时长/帧数/字节上限淘汰、前置+后置拼接导出 H.264 `yuv420p` 无声 MP4、首帧颜色归属与 `verify_clip_decodable` 校验、RTSP 3.7s 短停留异步导出不阻塞主循环与提前停止即时唤醒、`decode_threads` 生效与配置参数边界校验。
+  - **全量 `pytest -v`**：**`34 passed, 1 skipped, 0 failed`（耗时约 30s）**：
+    - `1 skipped`：`test_nas_verify_and_prepare_script_sanitizes_config_and_verifies_stream`（常驻 `go2rtc` 占用 1984/8554 端口，按预期跳过）；
+    - `test_hevc_2960x1666_10_6fps_resident_run_full_pipeline_and_h264_clips` 在 16 核主机直接通过（`rss_peak_mib < 350.0`）。
+  - **真机 RTSP 临时录片校验（`rtsp://127.0.0.1:8554/petcam`，`TemporaryDirectory` 隔离运行，已自动删除临时文件，未污染 `data/events.jsonl` 与 `data/clips/`）**：
+    - 18.03s 运行内读取 `201` 帧 / 抽样 `26` 帧，`max_frame_gap_s=0.115s`，`disconnect_count=0`，环形缓冲 `pushed=56 / evicted=7 / peak_bytes=1,837,140`（`1.75 MiB`）；
+    - 模拟 3.742s 短停留事件导出 `data/clips/ev_0deb166a4ed4.mp4`：`verify_clip_decodable` 通过（`ok=True, codec=h264, pix_fmt=yuv420p, 960x540, nb_frames=50, duration=10.0s, audio_streams=0, size=344,273 bytes`）；
+    - 首帧与前段抽样灰度统计：`f0=(mean 82.77, std 68.50)`、`f1=(82.77, 68.50)`、`f2=(82.70, 68.53)`、`f5=(83.15, 68.59)`、`f10=(82.66, 68.57)`、`f25=(83.10, 68.60)`，首帧起画面亮度与对比度方差稳定正常，无灰屏残帧。
+
+---
+
+## 本轮新增真机多宠采集回收（2026-12-23 第七轮 · 第二轮 24 小时闭环）
+
+- **第二轮 24 小时真机多宠到访采集实测完成**（脱敏报告：`private/reports/pv06_resident_20261223_132952.md` / `.json`，采用 `systemd-run --user` + `Linger=yes` 独立托管并配每 2 小时健康巡检）：
+  - **起止与完成度**：`2026-12-22T13:29:52+08:00` ~ `2026-12-23T13:29:52+08:00`，目标 `86400.0s` / 实测 `86400.08s`（`exit_reason=duration_elapsed`，`2845` 次 30s 遥测采样）；
+  - **稳定性与资源**（主机 `AMD Ryzen 7 PRO 8845HS` 16 核 / `29.2 GiB` RAM）：进程 RSS 均值 **`492.89 MiB`** / 峰值 **`518.94 MiB`**（可用内存最低 `22630.0 MiB`），CPU 均值 **`58.9%`** / 峰值 **`66.9%`**；总读取 **`1,219,619`** 帧 / 抽样 **`160,220`** 帧，最长无帧间隔 **`65.014s`**，断流 `3` / 重连 `1` 自动恢复；
+  - **磁盘增量与清理**：`clips/` 文件数 `11 → 20`（净增 `+9` 个，`+17.963 MiB`），自动清理释放 `3` 个旧受管片段（`0.099 MiB`）；
+  - **真实到访事件统计**：共捕获 **`12` 条完整事件**（`completed=12, interrupted=0`，全部附带无声短片），物种全部为 `cat`（`dog=0, unknown=0`），停留时长 `3.2s ~ 60.9s`（`<6s` 短停留 4 条、`8.0s ~ 60.9s` 中长停留 8 条）；
+  - **暴露的下一阶段调优项**：① `pause_on_shift=false` 下仍触发 16 次 `camera_shift` 告警（变化率 `46.6%~63.3%`、`corr=0.19~0.69`），说明当前判据对光照/近景遮挡仍过于敏感；② 全天 `dog=0`，待主人复核短片确认是未到访食盆还是漏检/误判为 `cat`；③ 4 条 `3.2s~5.3s` 短停留事件可用于验证后置 RTSP 切片滞后问题，评估前置环形缓冲。
+
+---
+
+## 本轮新增真机终验交付（2026-12-21 第六轮 · PV-06 24 小时常驻闭环）
+
+- **绿联 NAS 24 小时真机常驻试跑（`PV-06`）实测通过**（脱敏报告：`private/reports/pv06_resident_20261221_004655.md` / `.json`）：
+  - **起止与完成度**：`2026-12-20T00:46:54+08:00` ~ `2026-12-21T00:46:55+08:00`，目标 `86400.0s` / 实测 `86400.15s`（`exit_reason=duration_elapsed`，每 `30s` 遥测采样共 `2848` 次）；
+  - **内存与稳定性（零内存泄漏、`earlyoom` 充裕安全）**：进程 RSS 均值 **`217.58 MiB`**、峰值 **`287.28 MiB`**；主机可用内存最低 `8299.1 MiB` / 均值 `9189.4 MiB`；后台 `go2rtc` 连续运行超 25 小时仅占约 `22 MiB` RSS，`serve-review` 连续运行超 24 小时仅占约 `15 MiB` RSS；
+  - **CPU 与主机负载**：进程 CPU 均值 **`76.2%`**、峰值 **`214.0%`**（4 核主机 `loadavg(1m)` 均值 `3.04` / 峰值 `11.50`）；
+  - **取流连续性与真实断流自动重连**：总读取 **`1,381,392`** 帧 / 抽样 **`161,687`** 帧，最长无帧间隔 **`3.521s`**；期间实测发生 **1 次真实断流并自动重连恢复（`disconnect=1 / reconnect=1`）**；
+  - **磁盘增量与清理**：`clips/` 文件数 `9 → 9`（净增量 `+0 bytes`，`cleanup_deleted_files=0`）。
+- **24 小时真机试跑暴露的下一阶段调优项（已于 2026-12-21 01:01 完成改造并启动复采）**：
+  - 报告第 4 节记录一次 `camera_shift` 告警（`全局变化率 82.9%`）并永久暂停食盆区域统计，导致首轮 24 小时确认到访事件为 `0` 条；
+  - 已完成 `CameraShiftConfig` / `CameraShiftDetector` / `pipeline.py` / `telemetry.py` 改造：告警与恢复消息均携带触发时间戳与结构相关系数 `corr`；支持 `auto_recover_frames` 画面归位自动解除暂停及 `pause_on_shift` 仅告警不暂停模式；默认连续帧提升至 `consecutive_frames=6`；补齐 2 项回归单测（针对性 `pytest` `13 passed, 0 failed`）。
+  - 已在 `private/petvision.local.yaml` 保留主人食盆多边形并启用 `pause_on_shift=false`、`consecutive_frames=6`、`auto_recover_frames=4`，于 `2026-12-21 01:01` 启动新一轮 24 小时真机多宠到访采集，待 `2026-12-22 01:06` 自动回收并分析真实猫狗到访召回与分类表现。
+
+---
+
+## 本轮新增排障、修复与实机复测交付（2026-12-20 第五轮）
+
+- **从首轮 31.9 分钟真机试跑（`00:11 ~ 00:43`，归档于 `private/reports/pv06_resident_20261220_004300.md`）定位并修复 2 项实时流缺陷**：
+  1. **RTSP 同步切片阻塞主取流循环（高危缺陷已修）**：
+     - 现象：首轮实机试跑期间，真实猫咪于 `00:28:15 ~ 00:29:43` 到访食盆约 90 秒，因 `ResidentMonitor` / `PetVisionPipeline` 在事件满 3 秒确认时**同步调用** `ffmpeg` 录制 10 秒 RTSP 短片，阻塞主循环 `~11.4s`（超过 `stall_timeout_s=8.0s`），触发假断流并将同一次进食拆成 6 条 ~3 秒 `interrupted` 碎片事件（`completed=0, interrupted=6`）。
+     - 修复：RTSP 模式改为 `ThreadPoolExecutor(max_workers=2)` 后台异步切片（离线文件模式保持同步）；新增 `EventStore.update_clip_path()`、SQLite/JSONL 原子写与线程锁，以及 `RetentionManager` 并发锁与原子清单写入，确保切片在事件结算后完成时也能安全回填 `clip_path`；`ClipRecorder.capture_clip()` 增加 `subprocess.TimeoutExpired` 容错清理。
+  2. **机位偏移检测 HEVC 冷启动/昼夜光照误锁（高危缺陷已修）**：
+     - 现象：`23:50` 25 秒短测与 `00:11` 首轮试跑均触发机位大幅偏移告警（分别报 `61.0%` 与 `85.0%`）并永久暂停检测，诱因是 HEVC 中途接入首个 IDR 前的过渡帧以及室内开关灯/昼夜红外切换引起全局像素亮度跳变。
+     - 修复：`CameraShiftConfig` / `CameraShiftDetector` 新增 `warmup_frames`（RTSP 启动与 `on_stream_reconnected()` 重连过渡帧预热/跳过，不覆盖原参考背景）与 `ignore_illumination_change`（空间结构相关系数 `>= 0.70` 时识别为光照/红外切换并自适应参考帧，真实云台转动仍触发暂停告警）；同步更新 `configs/petvision.example.yaml` 与 `private/petvision.local.yaml`（保留主人已标定食盆多边形）。
+- **回归测试与修复版真机实测结果**：
+  - 新增 2 项回归测试（`test_resident_run_rtsp_async_clip_does_not_stall_or_interrupt_event`、`test_camera_shift_warmup_and_illumination_resilience`）；
+  - 全量 `pytest -v`（常驻 `go2rtc` 运行状态下）：**`26 passed, 1 skipped, 0 failed`（耗时 99.40s）**（跳过的 1 项为需独占 1984/8554 端口的脚本测试）；
+  - 修复版 25 秒真机实时流复测（`private/reports/pv06_resident_20261220_004555.md`）：读取 `319` 帧 / 抽样 `40` 帧，最长无帧间隔 **`0.315s`**，断流 `0` / 重连 `0`，**无机位偏移误报**，RSS 均值 **`221.67 MiB`** / 峰值 **`321.65 MiB`**，CPU 均值 **`158.4%`**（全时段持续运行 YOLOX，主机可用内存最低 `8.72 GiB`）；
+  - 已于 `2026-12-20 00:46` 重启本地复核台（`127.0.0.1:8765`）并正式拉起修复版 **24 小时真机常驻试跑**（`resident-run --duration-s 86400 --sample-interval-s 30`）。
 
 ---
 
