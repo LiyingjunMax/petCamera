@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
@@ -27,7 +28,7 @@ import time
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-from petvision.clips import ClipRecorder
+from petvision.clips import ClipCaptureSession, ClipRecorder, FrameRingBuffer
 from petvision.config import PetVisionConfig, ensure_relative_path
 from petvision.detector import BaseDetector, YoloxOnnxDetector
 from petvision.env_check import _read_cpu_model, _read_memory_info
@@ -362,12 +363,29 @@ class ResidentMonitor:
             sqlite_rel_path=config.storage.sqlite_path,
             jsonl_rel_path=config.storage.jsonl_path,
         )
+        self.ring_buffer: FrameRingBuffer | None = None
+        if (
+            config.source.kind == "rtsp"
+            and config.clips.enabled
+            and config.clips.ring_buffer_enabled
+            and hasattr(self.clip_recorder, "capture_clip_from_frames")
+        ):
+            self.ring_buffer = FrameRingBuffer(
+                max_duration_s=config.clips.ring_buffer_seconds,
+                target_fps=config.clips.ring_buffer_fps,
+                max_width=config.clips.ring_buffer_max_width,
+                jpeg_quality=config.clips.ring_buffer_jpeg_quality,
+                max_bytes=int(config.clips.ring_buffer_max_mb * 1024 * 1024),
+            )
         self.reader = VideoStreamReader(
             config=config.source,
             capture_factory=capture_factory,
             clock=self._clock,
             sleep_fn=sleep_fn,
             max_runtime_s=self.duration_s,
+            frame_buffer_callback=self.ring_buffer.push if self.ring_buffer is not None else None,
+            frame_buffer_fps=config.clips.ring_buffer_fps if self.ring_buffer is not None else None,
+            frame_buffer_max_width=config.clips.ring_buffer_max_width if self.ring_buffer is not None else None,
         )
 
     def _build_detector(self) -> BaseDetector:
@@ -464,6 +482,47 @@ class ResidentMonitor:
         # 记录初始基线快照
         _take_sample(run_cleanup=False)
 
+        event_lock = threading.Lock()
+        use_async_clips = self.config.source.kind == "rtsp" and self.config.clips.enabled
+        clip_executor = (
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="petvision-clip")
+            if use_async_clips
+            else None
+        )
+
+        def _capture_and_attach(event_id: str, first_seen_s: float) -> None:
+            try:
+                clip_rel = self.clip_recorder.capture_clip(
+                    event_id=event_id,
+                    source_kind=self.config.source.kind,
+                    source_uri=self.config.source.uri,
+                    start_time_s=first_seen_s,
+                    rtsp_transport=self.config.source.rtsp_transport,
+                )
+            except Exception:
+                return
+            if clip_rel:
+                with event_lock:
+                    self.tracker.attach_clip_path(event_id, clip_rel)
+                    self.store.update_clip_path(event_id, clip_rel)
+
+        def _capture_buffered_and_attach(event_id: str, session: ClipCaptureSession) -> None:
+            try:
+                wait_timeout = max(5.0, float(self.config.clips.duration_s) + 5.0)
+                frames = session.wait_frames(timeout_s=wait_timeout)
+                clip_rel = self.clip_recorder.capture_clip_from_frames(
+                    event_id=event_id,
+                    frames=frames,
+                    target_duration_s=float(self.config.clips.duration_s),
+                    target_fps=float(self.config.clips.ring_buffer_fps),
+                )
+            except Exception:
+                return
+            if clip_rel:
+                with event_lock:
+                    self.tracker.attach_clip_path(event_id, clip_rel)
+                    self.store.update_clip_path(event_id, clip_rel)
+
         gen = self.reader.iter_events()
         try:
             for stream_event in gen:
@@ -477,21 +536,29 @@ class ResidentMonitor:
                     break
 
                 if stream_event.kind == "interrupted":
-                    for ev in self.tracker.handle_stream_interrupted():
-                        self.store.save_event(ev)
+                    with event_lock:
+                        for ev in self.tracker.handle_stream_interrupted():
+                            self.store.save_event(ev)
                 elif stream_event.kind == "reconnected":
                     saw_reconnect = True
+                    self.shift_detector.on_stream_reconnected()
                 elif stream_event.kind == "frame" and stream_event.packet is not None:
                     if saw_reconnect:
                         frames_after_reconnect += 1
                     pkt = stream_event.packet
-                    shift_status = self.shift_detector.update(pkt.frame)
-                    if shift_status.paused:
-                        if not shift_alert_recorded:
+                    shift_status = self.shift_detector.update(pkt.frame, time_label=pkt.time_label)
+                    if shift_status.recovered and shift_status.message:
+                        alerts.append(shift_status.message)
+                        shift_alert_recorded = False
+                    elif shift_status.shifted and shift_status.message:
+                        if not shift_alert_recorded or not shift_status.paused:
                             alerts.append(shift_status.message)
                             shift_alert_recorded = True
-                        for ev in self.tracker.handle_stream_interrupted():
-                            self.store.save_event(ev)
+
+                    if shift_status.paused:
+                        with event_lock:
+                            for ev in self.tracker.handle_stream_interrupted():
+                                self.store.save_event(ev)
                     else:
                         detections = self.detector.detect(pkt.frame, timestamp_s=pkt.timestamp_s)
                         in_zone_species = [
@@ -500,23 +567,31 @@ class ResidentMonitor:
                             if self.zone_checker.contains_bbox(det.norm_bbox)
                         ]
                         counts = aggregate_zone_detections(self.zone_checker.name, in_zone_species)
-                        outcome = self.tracker.update(
-                            timestamp_s=pkt.timestamp_s,
-                            time_label=pkt.time_label,
-                            zone_species_counts=counts,
-                        )
-                        for notice in outcome.newly_confirmed:
-                            clip_rel = self.clip_recorder.capture_clip(
-                                event_id=notice.event_id,
-                                source_kind=self.config.source.kind,
-                                source_uri=self.config.source.uri,
-                                start_time_s=notice.first_seen_s,
-                                rtsp_transport=self.config.source.rtsp_transport,
+                        with event_lock:
+                            outcome = self.tracker.update(
+                                timestamp_s=pkt.timestamp_s,
+                                time_label=pkt.time_label,
+                                zone_species_counts=counts,
                             )
-                            if clip_rel:
-                                self.tracker.attach_clip_path(notice.event_id, clip_rel)
-                        for ev in outcome.closed_events:
-                            self.store.save_event(ev)
+                        for notice in outcome.newly_confirmed:
+                            if self.ring_buffer is not None and clip_executor is not None:
+                                target_start_s = max(
+                                    0.0,
+                                    float(notice.first_seen_s) - float(self.config.clips.pre_roll_s),
+                                )
+                                session = self.ring_buffer.open_clip_session(
+                                    start_s=target_start_s,
+                                    duration_s=float(self.config.clips.duration_s),
+                                )
+                                clip_executor.submit(_capture_buffered_and_attach, notice.event_id, session)
+                            elif clip_executor is not None:
+                                clip_executor.submit(_capture_and_attach, notice.event_id, notice.first_seen_s)
+                            else:
+                                _capture_and_attach(notice.event_id, notice.first_seen_s)
+                        if outcome.closed_events:
+                            with event_lock:
+                                for ev in outcome.closed_events:
+                                    self.store.save_event(ev)
 
                 if (self._clock() - last_sample_c) >= self.sample_interval_s:
                     _take_sample(run_cleanup=True)
@@ -525,9 +600,15 @@ class ResidentMonitor:
                     exit_reason = "source_eof"
         finally:
             gen.close()
+            if self.ring_buffer is not None:
+                self.ring_buffer.close()
             # 优雅结算当前已确认事件并持久化至 SQLite / JSONL
-            for ev in self.tracker.finalize_eof():
-                self.store.save_event(ev)
+            with event_lock:
+                for ev in self.tracker.finalize_eof():
+                    self.store.save_event(ev)
+            # 等待进行中的异步切片线程收尾并回填 clip_path
+            if clip_executor is not None:
+                clip_executor.shutdown(wait=True)
             # 末尾再做一次受管清理与最终资源采样
             _take_sample(run_cleanup=True)
             if installed_signals:

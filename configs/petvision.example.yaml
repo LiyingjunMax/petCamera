@@ -14,6 +14,8 @@ source:
   sample_fps: 2.0
   # 分析帧最大宽度（默认 960；实机 2960x1666 500 万像素即时等比降采样至 960x540，单帧内存直降 9 倍+）
   analysis_max_width: 960
+  # FFmpeg/OpenCV 视频解码线程上限（默认 2；避免高核数主机按 CPU 核心数拉满 HEVC 帧级解码缓存导致 RSS 暴涨，0 表示不限）
+  decode_threads: 2
   # HEVC 中途接入等待首个 IDR 关键帧的平滑宽限时间（秒），期间空帧不误计为断流
   hevc_keyframe_grace_s: 5.0
   # 实时流记录使用的时区
@@ -61,8 +63,17 @@ zone:
     pixel_diff_threshold: 30.0
     # 画面变化像素占比阈值（0.0~1.0）；全局大幅偏移通常 > 0.45，单只宠物走入一般 < 0.30
     changed_ratio_threshold: 0.45
-    # 连续触发帧数，防止瞬时闪光误报
-    consecutive_frames: 2
+    # 连续触发帧数（2fps 下 6 帧约 3 秒），防止瞬时遮挡/闪光误报
+    consecutive_frames: 6
+    # RTSP HEVC 启动/重连后的预热帧数（2fps 下 6 帧约 3 秒），避免首个 IDR 稳定前误锁机位
+    warmup_frames: 6
+    # 24h 常驻场景开启光照/昼夜红外切换豁免（整体亮度变化但空间结构高相关时自适应参考帧）
+    ignore_illumination_change: true
+    illumination_corr_threshold: 0.70
+    # 触发偏移告警时是否暂停统计（false 表示仅记录带时间戳告警、不中断多宠到访统计）
+    pause_on_shift: true
+    # 暂停态下画面连续恢复与参考机位一致的帧数（>0 时自动解除暂停，0 表示需人工 reset）
+    auto_recover_frames: 4
 
 # 事件合并规则（严格对应交接文档第 6 节）
 events:
@@ -78,7 +89,7 @@ clips:
   dir: "data/clips"
   # 目标片段时长（秒）
   duration_s: 10.0
-  # 事件确认时间点向前预留的秒数（仅本地离线视频精确定位或环形缓存可用时生效）
+  # 事件首次命中时间点向前预留的秒数（离线模式精确 seek，RTSP 模式从前置环形缓冲回溯）
   pre_roll_s: 2.0
   # 强制关闭音频（对应 FFmpeg -an，保护家庭语音隐私）
   disable_audio: true
@@ -88,6 +99,18 @@ clips:
   preset: "ultrafast"
   # libx264 恒定质量系数（默认 26，体积小巧且清晰可读）
   crf: 26
+  # RTSP 模式启用轻量前置环形缓冲（复用主流程已正常解码的降采样 JPEG 帧，彻底消除开头灰屏与短停留滞后）
+  ring_buffer_enabled: true
+  # 环形缓冲保留时长（秒，建议 >= confirm_seconds + pre_roll_s + 余量）
+  ring_buffer_seconds: 12.0
+  # 环形缓冲抽帧帧率（默认 5 fps，兼顾画面流畅度与 N5105 低 CPU/低内存占用）
+  ring_buffer_fps: 5.0
+  # 环形缓冲帧最大宽度（默认 960，与 analysis_max_width 一致可复用分析降采样帧）
+  ring_buffer_max_width: 960
+  # 环形缓冲 JPEG 压缩质量（1~100，默认 80，960x540 单帧约 36~100 KiB）
+  ring_buffer_jpeg_quality: 80
+  # 环形缓冲内存硬上限（MiB，默认 24 MiB，适配 8 GiB NAS earlyoom 约束）
+  ring_buffer_max_mb: 24.0
 
 # 片段保留与自动清理策略（仅清理清单内由 PetVision 生成的文件）
 retention:

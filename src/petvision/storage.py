@@ -44,6 +44,7 @@ class EventStore:
         self.jsonl_rel_path = ensure_relative_path(jsonl_rel_path, self.project_root)
         self.sqlite_abs_path = (self.project_root / self.sqlite_rel_path).resolve()
         self.jsonl_abs_path = (self.project_root / self.jsonl_rel_path).resolve()
+        self._lock = threading.RLock()
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -76,51 +77,70 @@ class EventStore:
         )
 
     def _sync_jsonl(self) -> None:
-        """将当前数据库记录同步写入 JSONL 文件（按 started_at 升序），保证双端一致。"""
+        """将当前数据库记录原子同步写入 JSONL 文件（按 started_at 升序），保证双端一致。"""
         events = self.list_events(ascending=True)
         self.jsonl_abs_path.parent.mkdir(parents=True, exist_ok=True)
         lines = [json.dumps(ev.to_dict(), ensure_ascii=False) for ev in events]
-        self.jsonl_abs_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+        tmp_path = self.jsonl_abs_path.with_name(f"{self.jsonl_abs_path.name}.tmp")
+        tmp_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+        os.replace(tmp_path, self.jsonl_abs_path)
 
     def save_event(self, event: VisitEvent) -> VisitEvent:
         """保存或更新单条到访记录，同步更新 SQLite 与 JSONL。"""
         clean = self._sanitize_event(event)
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO events (
-                    event_id, source_kind, zone, species,
-                    started_at, ended_at, duration_s, max_count,
-                    clip_path, status, review_label
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(event_id) DO UPDATE SET
-                    source_kind=excluded.source_kind,
-                    zone=excluded.zone,
-                    species=excluded.species,
-                    started_at=excluded.started_at,
-                    ended_at=excluded.ended_at,
-                    duration_s=excluded.duration_s,
-                    max_count=excluded.max_count,
-                    clip_path=excluded.clip_path,
-                    status=excluded.status,
-                    review_label=excluded.review_label
-                """,
-                (
-                    clean.event_id,
-                    clean.source_kind,
-                    clean.zone,
-                    clean.species,
-                    clean.started_at,
-                    clean.ended_at,
-                    clean.duration_s,
-                    clean.max_count,
-                    clean.clip_path,
-                    clean.status,
-                    clean.review_label,
-                ),
-            )
-        self._sync_jsonl()
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO events (
+                        event_id, source_kind, zone, species,
+                        started_at, ended_at, duration_s, max_count,
+                        clip_path, status, review_label
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(event_id) DO UPDATE SET
+                        source_kind=excluded.source_kind,
+                        zone=excluded.zone,
+                        species=excluded.species,
+                        started_at=excluded.started_at,
+                        ended_at=excluded.ended_at,
+                        duration_s=excluded.duration_s,
+                        max_count=excluded.max_count,
+                        clip_path=CASE WHEN excluded.clip_path != '' THEN excluded.clip_path ELSE events.clip_path END,
+                        status=excluded.status,
+                        review_label=excluded.review_label
+                    """,
+                    (
+                        clean.event_id,
+                        clean.source_kind,
+                        clean.zone,
+                        clean.species,
+                        clean.started_at,
+                        clean.ended_at,
+                        clean.duration_s,
+                        clean.max_count,
+                        clean.clip_path,
+                        clean.status,
+                        clean.review_label,
+                    ),
+                )
+            self._sync_jsonl()
         return clean
+
+    def update_clip_path(self, event_id: str, clip_path: str) -> bool:
+        """异步切片完成后为已落盘事件回填相对片段路径，同步更新 SQLite 与 JSONL。"""
+        safe_clip = ensure_relative_path(clip_path) if clip_path else ""
+        if not safe_clip:
+            return False
+        with self._lock:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE events SET clip_path = ? WHERE event_id = ?",
+                    (safe_clip, event_id),
+                )
+                updated = cur.rowcount > 0
+            if updated:
+                self._sync_jsonl()
+            return updated
 
     def _row_to_event(self, row: sqlite3.Row) -> VisitEvent:
         return VisitEvent(
@@ -175,14 +195,15 @@ class EventStore:
         """为指定事件打人工复核标签（路过 / 停留 / 进食 / 看不清）。"""
         if label not in VALID_REVIEW_LABELS:
             raise ValueError(f"无效的复核标签 '{label}'，允许值: {', '.join(VALID_REVIEW_LABELS)}")
-        with self._connect() as conn:
-            cur = conn.execute(
-                "UPDATE events SET review_label = ? WHERE event_id = ?",
-                (label, event_id),
-            )
-            if cur.rowcount == 0:
-                raise KeyError(f"未找到事件: {event_id}")
-        self._sync_jsonl()
-        updated = self.get_event(event_id)
-        assert updated is not None
-        return updated
+        with self._lock:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE events SET review_label = ? WHERE event_id = ?",
+                    (label, event_id),
+                )
+                if cur.rowcount == 0:
+                    raise KeyError(f"未找到事件: {event_id}")
+            self._sync_jsonl()
+            updated = self.get_event(event_id)
+            assert updated is not None
+            return updated

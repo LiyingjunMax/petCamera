@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from petvision.config import SourceConfig
-from petvision.stream import VideoStreamReader
+from petvision.stream import VideoStreamReader, default_capture_factory
 
 
 def _create_test_video(path: Path, fps: int = 10, duration_s: int = 5) -> None:
@@ -208,3 +208,16 @@ def test_hevc_5mp_downsample_and_midstream_keyframe_grace() -> None:
         assert fe.packet is not None
         assert fe.packet.frame.shape == (540, 960, 3)
         assert fe.packet.frame.nbytes * 9 < (2960 * 1666 * 3)
+
+
+def test_default_capture_factory_applies_decode_threads(tmp_path: Path) -> None:
+    vid = tmp_path / "threads_check.mp4"
+    _create_test_video(vid, fps=10, duration_s=1)
+
+    cap = default_capture_factory("file", str(vid), decode_threads=2)
+    try:
+        assert cap.isOpened()
+        if hasattr(cv2, "CAP_PROP_N_THREADS"):
+            assert int(cap.get(cv2.CAP_PROP_N_THREADS)) == 2
+    finally:
+        cap.release()

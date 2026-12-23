@@ -63,6 +63,7 @@ class SourceConfig:
     reconnect_max_delay_s: float = 30.0
     max_reconnect_attempts: int = 0
     analysis_max_width: int = 960
+    decode_threads: int = 2
     hevc_keyframe_grace_s: float = 5.0
     hevc_startup_max_empty_reads: int = 30
 
@@ -85,6 +86,11 @@ class CameraShiftConfig:
     pixel_diff_threshold: float = 30.0
     changed_ratio_threshold: float = 0.45
     consecutive_frames: int = 2
+    warmup_frames: int = 0
+    ignore_illumination_change: bool = False
+    illumination_corr_threshold: float = 0.70
+    pause_on_shift: bool = True
+    auto_recover_frames: int = 0
 
 
 @dataclass
@@ -117,6 +123,12 @@ class ClipsConfig:
     max_width: int = 1280
     preset: str = "ultrafast"
     crf: int = 26
+    ring_buffer_enabled: bool = True
+    ring_buffer_seconds: float = 12.0
+    ring_buffer_fps: float = 5.0
+    ring_buffer_max_width: int = 960
+    ring_buffer_jpeg_quality: int = 80
+    ring_buffer_max_mb: float = 24.0
 
 
 @dataclass
@@ -167,6 +179,8 @@ class PetVisionConfig:
             raise ValueError("重连退避时间参数无效")
         if self.source.analysis_max_width < 0:
             raise ValueError("source.analysis_max_width 不能小于 0")
+        if self.source.decode_threads < 0:
+            raise ValueError("source.decode_threads 不能小于 0")
         if self.source.hevc_keyframe_grace_s < 0:
             raise ValueError("source.hevc_keyframe_grace_s 不能小于 0")
         if self.source.hevc_startup_max_empty_reads < 0:
@@ -186,6 +200,12 @@ class PetVisionConfig:
         for idx, (x, y) in enumerate(self.zone.polygon):
             if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
                 raise ValueError(f"zone.polygon 第 {idx} 个顶点 ({x}, {y}) 超出归一化范围 [0.0, 1.0]")
+        if self.zone.camera_shift.warmup_frames < 0:
+            raise ValueError("zone.camera_shift.warmup_frames 不能小于 0")
+        if self.zone.camera_shift.auto_recover_frames < 0:
+            raise ValueError("zone.camera_shift.auto_recover_frames 不能小于 0")
+        if not (0.0 <= self.zone.camera_shift.illumination_corr_threshold <= 1.0):
+            raise ValueError("zone.camera_shift.illumination_corr_threshold 必须在 [0.0, 1.0] 之间")
 
         if self.events.confirm_seconds <= 0:
             raise ValueError("events.confirm_seconds 必须大于 0")
@@ -194,10 +214,22 @@ class PetVisionConfig:
 
         if self.clips.duration_s <= 0:
             raise ValueError("clips.duration_s 必须大于 0")
+        if self.clips.pre_roll_s < 0:
+            raise ValueError("clips.pre_roll_s 不能小于 0")
         if self.clips.max_width < 0:
             raise ValueError("clips.max_width 不能小于 0")
         if not (0 <= self.clips.crf <= 51):
             raise ValueError("clips.crf 必须在 [0, 51] 之间")
+        if self.clips.ring_buffer_seconds <= 0:
+            raise ValueError("clips.ring_buffer_seconds 必须大于 0")
+        if self.clips.ring_buffer_fps <= 0:
+            raise ValueError("clips.ring_buffer_fps 必须大于 0")
+        if self.clips.ring_buffer_max_width < 0:
+            raise ValueError("clips.ring_buffer_max_width 不能小于 0")
+        if not (1 <= self.clips.ring_buffer_jpeg_quality <= 100):
+            raise ValueError("clips.ring_buffer_jpeg_quality 必须在 [1, 100] 之间")
+        if self.clips.ring_buffer_max_mb <= 0:
+            raise ValueError("clips.ring_buffer_max_mb 必须大于 0")
         if self.retention.max_days < 0 or self.retention.max_total_mb <= 0:
             raise ValueError("retention 参数无效")
 

@@ -229,3 +229,97 @@ def test_resident_run_cli_invocation(tmp_path: Path) -> None:
     assert rc == 0
     assert len(list((tmp_path / "private" / "reports").glob("pv06_resident_*.json"))) == 1
     assert len(list((tmp_path / "private" / "reports").glob("pv06_resident_*.md"))) == 1
+
+
+class _SlowAsyncClipRecorder:
+    """模拟实时 RTSP 慢速切片（后台耗时录制），验证不阻塞主取流循环且可回填 clip_path。"""
+
+    def __init__(self, release_gate: threading.Event, delay_s: float = 0.05) -> None:
+        self.release_gate = release_gate
+        self.delay_s = delay_s
+        self.started = threading.Event()
+        self.calls: list[str] = []
+
+    def capture_clip(
+        self,
+        event_id: str,
+        source_kind: str,
+        source_uri: str,
+        start_time_s: float = 0.0,
+        rtsp_transport: str = "tcp",
+    ) -> str:
+        self.calls.append(event_id)
+        self.started.set()
+        self.release_gate.wait(timeout=5.0)
+        time.sleep(self.delay_s)
+        return f"data/clips/{event_id}.mp4"
+
+
+def test_resident_run_rtsp_async_clip_does_not_stall_or_interrupt_event(tmp_path: Path) -> None:
+    """回归测试：RTSP 实时流 10 秒切片必须在后台异步执行，不得阻塞主循环触发 stall/interrupted。"""
+    clock_now = [1000.0]
+    stop_event = threading.Event()
+    clip_gate = threading.Event()
+
+    def fake_clock() -> float:
+        return clock_now[0]
+
+    def fake_sleep(dt: float) -> None:
+        clock_now[0] += dt
+
+    cfg = PetVisionConfig(project_root=tmp_path)
+    cfg.source.kind = "rtsp"
+    cfg.source.uri = "rtsp://127.0.0.1:8554/petcam"
+    cfg.source.sample_fps = 2.0
+    cfg.source.stall_timeout_s = 8.0
+    cfg.zone.camera_shift.enabled = False
+    cfg.clips.enabled = True
+    cfg.events.confirm_seconds = 3.0
+    cfg.events.leave_seconds = 5.0
+
+    # 猫在 0~10s 持续进食，10~18s 离开并正常结算；36 帧（18s）后停止
+    detector = ReplayDetector(
+        [
+            ReplayTrackSpan(start_s=0.0, end_s=10.0, species="cat", norm_bbox=(0.35, 0.45, 0.65, 0.80)),
+        ]
+    )
+    slow_recorder = _SlowAsyncClipRecorder(release_gate=clip_gate, delay_s=0.02)
+
+    class _GatedRtspCapture(_EndlessRtspCapture):
+        def read(self) -> tuple[bool, np.ndarray | None]:
+            ok, frm = super().read()
+            # 在事件已确认并结算之后（第 34 帧，17s）才放行后台切片完成，验证迟到回填 SQLite/JSONL
+            if self._emitted == 34:
+                clip_gate.set()
+            return ok, frm
+
+    monitor = ResidentMonitor(
+        config=cfg,
+        duration_s=60.0,
+        sample_interval_s=5.0,
+        detector=detector,
+        clip_recorder=slow_recorder,  # type: ignore[arg-type]
+        capture_factory=lambda _k, _u, _t: _GatedRtspCapture(clock_now, stop_event, stop_after_frames=36),
+        clock=fake_clock,
+        sleep_fn=fake_sleep,
+        stop_event=stop_event,
+        save_reports=False,
+    )
+    report = monitor.run()
+
+    # 必须是一次完整的 completed 事件，绝不能被切片阻塞拆分为多条 interrupted
+    assert report.disconnect_count == 0
+    assert report.events_total == 1
+    assert report.events_completed == 1
+    assert report.events_interrupted == 0
+    assert len(slow_recorder.calls) == 1
+
+    # 验证异步迟到完成的 clip_path 已正确回填到 SQLite 与 JSONL
+    stored = monitor.store.list_events()
+    assert len(stored) == 1
+    assert stored[0].status == "completed"
+    assert stored[0].duration_s >= 9.0
+    assert stored[0].clip_path == f"data/clips/{stored[0].event_id}.mp4"
+    jsonl_lines = (tmp_path / "data" / "events.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(jsonl_lines) == 1
+    assert json.loads(jsonl_lines[0])["clip_path"] == stored[0].clip_path

@@ -20,7 +20,12 @@ def test_load_example_config_and_defaults() -> None:
     assert cfg.source.rtsp_transport == "tcp"
     assert cfg.source.sample_fps == 2.0
     assert cfg.source.analysis_max_width == 960
+    assert cfg.source.decode_threads == 2
     assert cfg.source.hevc_keyframe_grace_s == 5.0
+    cfg.source.decode_threads = -1
+    with pytest.raises(ValueError, match="decode_threads"):
+        cfg.validate()
+    cfg.source.decode_threads = 2
     assert cfg.events.confirm_seconds == 3.0
     assert cfg.events.leave_seconds == 10.0
     assert cfg.clips.duration_s == 10.0
@@ -28,6 +33,12 @@ def test_load_example_config_and_defaults() -> None:
     assert cfg.clips.max_width == 1280
     assert cfg.clips.preset == "ultrafast"
     assert cfg.clips.crf == 26
+    assert cfg.clips.ring_buffer_enabled is True
+    assert cfg.clips.ring_buffer_seconds == 12.0
+    assert cfg.clips.ring_buffer_fps == 5.0
+    assert cfg.clips.ring_buffer_max_width == 960
+    assert cfg.clips.ring_buffer_jpeg_quality == 80
+    assert cfg.clips.ring_buffer_max_mb == 24.0
     assert cfg.review_web.host == "127.0.0.1"
 
 

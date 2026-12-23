@@ -123,12 +123,30 @@ class StreamStats:
         }
 
 
-def default_capture_factory(source_kind: str, uri: str, rtsp_transport: str = "tcp") -> CaptureLike:
-    """默认 OpenCV 采集工厂，RTSP 模式强制通过 FFmpeg 后端使用 TCP 传输。"""
+def default_capture_factory(
+    source_kind: str,
+    uri: str,
+    rtsp_transport: str = "tcp",
+    decode_threads: int = 2,
+) -> CaptureLike:
+    """默认 OpenCV 采集工厂，RTSP 模式强制通过 FFmpeg 后端使用 TCP 传输并限制解码线程数。"""
+    params: list[int] = []
+    n_threads_prop = getattr(cv2, "CAP_PROP_N_THREADS", None)
+    if decode_threads > 0 and n_threads_prop is not None:
+        params.extend([int(n_threads_prop), int(decode_threads)])
+
     if source_kind == "rtsp":
         # OpenCV FFmpeg 后端通过环境变量设置 RTSP TCP 传输与超时（微秒）
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = f"rtsp_transport;{rtsp_transport}|stimeout;5000000"
+        if params:
+            return cv2.VideoCapture(uri, cv2.CAP_FFMPEG, params)
         return cv2.VideoCapture(uri, cv2.CAP_FFMPEG)
+
+    if params:
+        cap = cv2.VideoCapture(uri, cv2.CAP_FFMPEG, params)
+        if cap.isOpened():
+            return cap
+        cap.release()
     return cv2.VideoCapture(uri)
 
 
@@ -142,12 +160,19 @@ class VideoStreamReader:
         clock: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         max_runtime_s: float | None = None,
+        frame_buffer_callback: Callable[[np.ndarray, float], None] | None = None,
+        frame_buffer_fps: float | None = None,
+        frame_buffer_max_width: int | None = None,
     ) -> None:
         self.config = config
         self._capture_factory = capture_factory or default_capture_factory
+        self._uses_default_factory = (capture_factory is None) or (capture_factory is default_capture_factory)
         self._clock = clock or time.monotonic
         self._sleep = sleep_fn or time.sleep
         self._max_runtime_s = max_runtime_s
+        self._frame_buffer_callback = frame_buffer_callback
+        self._frame_buffer_fps = frame_buffer_fps
+        self._frame_buffer_max_width = frame_buffer_max_width
         self._tz = ZoneInfo(config.timezone)
         self.stats = StreamStats(source_kind=config.kind)
 
@@ -163,14 +188,24 @@ class VideoStreamReader:
         else:
             raise ValueError(f"不支持的输入类型: {self.config.kind}")
 
+    def _open_capture(self, source_kind: str, uri: str, rtsp_transport: str) -> CaptureLike:
+        if self._uses_default_factory:
+            return default_capture_factory(
+                source_kind,
+                uri,
+                rtsp_transport,
+                decode_threads=self.config.decode_threads,
+            )
+        return self._capture_factory(source_kind, uri, rtsp_transport)
+
     def _iter_file_events(self) -> Iterator[StreamEvent]:
         if not self.config.uri:
             raise ValueError("离线文件模式必须提供 source.uri")
         # 仅当使用默认工厂时检查文件存在性，方便单元测试注入自定义桩
-        if self._capture_factory is default_capture_factory and not Path(self.config.uri).exists():
+        if self._uses_default_factory and not Path(self.config.uri).exists():
             raise FileNotFoundError(f"本地视频文件不存在: {self.config.uri}")
 
-        cap = self._capture_factory("file", self.config.uri, self.config.rtsp_transport)
+        cap = self._open_capture("file", self.config.uri, self.config.rtsp_transport)
         if not cap.isOpened():
             cap.release()
             raise RuntimeError(f"无法打开本地视频文件: {self.config.uri}")
@@ -236,9 +271,20 @@ class VideoStreamReader:
             raise ValueError("RTSP 模式必须提供 source.uri")
 
         sample_interval = 1.0 / self.config.sample_fps
+        buffer_interval = (
+            1.0 / float(self._frame_buffer_fps)
+            if (self._frame_buffer_fps is not None and self._frame_buffer_fps > 0.0)
+            else 0.0
+        )
+        buffer_max_w = (
+            int(self._frame_buffer_max_width)
+            if self._frame_buffer_max_width is not None
+            else int(self.config.analysis_max_width)
+        )
         start_clock = self._clock()
         last_frame_clock: float | None = None
         last_sampled_clock: float | None = None
+        last_buffered_clock: float | None = None
         disconnect_started_clock: float | None = None
         backoff_s = self.config.reconnect_initial_delay_s
         attempts = 0
@@ -256,7 +302,7 @@ class VideoStreamReader:
         try:
             while not _runtime_exceeded():
                 if cap is None:
-                    cap = self._capture_factory("rtsp", self.config.uri, self.config.rtsp_transport)
+                    cap = self._open_capture("rtsp", self.config.uri, self.config.rtsp_transport)
                     if not cap.isOpened():
                         cap.release()
                         cap = None
@@ -363,14 +409,49 @@ class VideoStreamReader:
 
                 self.stats.total_frames_read += 1
 
-                if last_sampled_clock is None or (now_c - last_sampled_clock) + 1e-6 >= sample_interval:
-                    self.stats.sampled_frames += 1
-                    last_sampled_clock = now_c
-                    ts_rel = round(now_c - start_clock, 6)
-                    label = self._now_iso_tz()
+                ts_rel = round(now_c - start_clock, 6)
+                should_sample = (
+                    last_sampled_clock is None
+                    or (now_c - last_sampled_clock) + 1e-6 >= sample_interval
+                )
+                should_buffer = (
+                    self._frame_buffer_callback is not None
+                    and (
+                        last_buffered_clock is None
+                        or buffer_interval <= 0.0
+                        or (now_c - last_buffered_clock) + 1e-6 >= buffer_interval
+                    )
+                )
+
+                analysis_frame: np.ndarray | None = None
+                if should_sample:
                     analysis_frame = downsample_frame_for_analysis(frame, self.config.analysis_max_width)
                     if analysis_frame.ndim >= 2:
                         self.stats.analysis_height, self.stats.analysis_width = analysis_frame.shape[:2]
+
+                if should_buffer and self._frame_buffer_callback is not None:
+                    if analysis_frame is not None and (
+                        buffer_max_w == self.config.analysis_max_width
+                        or (
+                            buffer_max_w > 0
+                            and self.config.analysis_max_width > 0
+                            and buffer_max_w < self.config.analysis_max_width
+                        )
+                    ):
+                        buf_frame = (
+                            analysis_frame
+                            if buffer_max_w == self.config.analysis_max_width
+                            else downsample_frame_for_analysis(analysis_frame, buffer_max_w)
+                        )
+                    else:
+                        buf_frame = downsample_frame_for_analysis(frame, buffer_max_w)
+                    self._frame_buffer_callback(buf_frame, ts_rel)
+                    last_buffered_clock = now_c
+
+                if should_sample and analysis_frame is not None:
+                    self.stats.sampled_frames += 1
+                    last_sampled_clock = now_c
+                    label = self._now_iso_tz()
                     pkt = FramePacket(
                         frame=analysis_frame,
                         timestamp_s=ts_rel,
@@ -384,6 +465,8 @@ class VideoStreamReader:
                         time_label=label,
                         packet=pkt,
                     )
+                else:
+                    del frame
 
                 frame_idx += 1
 
