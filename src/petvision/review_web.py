@@ -22,6 +22,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 import json
 import mimetypes
+import os
+import stat
 import re
 import shutil
 import subprocess
@@ -38,8 +40,10 @@ import cv2
 import numpy as np
 import yaml
 
-from petvision.config import PetVisionConfig, VALID_REVIEW_LABELS, ensure_relative_path
+from petvision.config import PetVisionConfig, ensure_relative_path
 from petvision.detector import BaseDetector, YoloxOnnxDetector
+from petvision.review import Conflict, Review, SH, instant
+from petvision.review_page import REVIEW_HTML
 from petvision.storage import EventStore
 from petvision.zone import detection_bottom_center, point_in_polygon
 
@@ -227,216 +231,6 @@ def extract_reference_frame_from_bytes(
             return extract_reference_frame_from_path(tmp_file, frame_index=frame_index)
 
     raise ValueError(f"不支持的上传文件后缀 '{suffix}'")
-
-
-REVIEW_HTML = """<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>PetVision 本地到访复核台</title>
-  <style>
-    :root {
-      --bg: #f6f7f9; --card: #ffffff; --ink: #1f2937; --muted: #6b7280;
-      --accent: #2563eb; --ok: #059669; --warn: #d97706; --border: #e5e7eb;
-    }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--ink); }
-    header { background: var(--card); border-bottom: 1px solid var(--border); padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
-    header h1 { margin: 0; font-size: 18px; }
-    nav { display: flex; gap: 10px; align-items: center; }
-    nav a { text-decoration: none; font-size: 13px; padding: 6px 12px; border-radius: 6px; color: var(--ink); border: 1px solid var(--border); background: #fff; }
-    nav a.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
-    header .meta { font-size: 13px; color: var(--muted); }
-    main { max-width: 1200px; margin: 18px auto; padding: 0 16px; display: grid; grid-template-columns: 1.45fr 1fr; gap: 16px; }
-    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
-    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-    .filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }
-    select, button { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: #fff; font-size: 13px; cursor: pointer; }
-    button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); }
-    tr.row { cursor: pointer; }
-    tr.row:hover { background: #f3f4f6; }
-    tr.row.active { background: #eff6ff; }
-    .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 12px; background: #e5e7eb; }
-    .badge.cat { background: #fef3c7; color: #92400e; }
-    .badge.dog { background: #dbeafe; color: #1e40af; }
-    .badge.unknown { background: #f3e8ff; color: #6b21a8; }
-    .badge.interrupted { background: #fee2e2; color: #991b1b; }
-    .badge.completed { background: #d1fae5; color: #065f46; }
-    video { width: 100%; max-height: 320px; background: #111; border-radius: 8px; margin: 10px 0; }
-    .label-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-    .label-btn { flex: 1; min-width: 72px; padding: 8px 10px; font-weight: 600; }
-    .label-btn.selected { background: var(--ok); color: #fff; border-color: var(--ok); }
-    .muted { color: var(--muted); font-size: 13px; }
-    .toast { margin-top: 8px; font-size: 13px; color: var(--ok); min-height: 20px; }
-  </style>
-</head>
-<body>
-  <header>
-    <h1>PetVision · 食盆到访复核台</h1>
-    <nav>
-      <a href="/" class="active">到访复核台</a>
-      <a href="/calibrate">食盆区域标定</a>
-    </nav>
-    <div class="meta">仅限本机访问 (127.0.0.1) · 默认无声短片 · 人工快速核对</div>
-  </header>
-  <main>
-    <section class="panel">
-      <div class="filters">
-        <label class="muted">物种</label>
-        <select id="f-species">
-          <option value="">全部</option>
-          <option value="cat">猫 (cat)</option>
-          <option value="dog">狗 (dog)</option>
-          <option value="unknown">未知 (unknown)</option>
-        </select>
-        <label class="muted">状态</label>
-        <select id="f-status">
-          <option value="">全部</option>
-          <option value="completed">正常结束 (completed)</option>
-          <option value="interrupted">记录中断 (interrupted)</option>
-        </select>
-        <button id="btn-refresh" class="primary">刷新列表</button>
-        <span id="count-info" class="muted"></span>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>开始时间</th>
-            <th>物种</th>
-            <th>停留(秒)</th>
-            <th>同框数</th>
-            <th>状态</th>
-            <th>人工标签</th>
-          </tr>
-        </thead>
-        <tbody id="event-tbody"></tbody>
-      </table>
-    </section>
-
-    <section class="panel" id="detail-panel">
-      <h3 style="margin-top:0;">片段复核与打标</h3>
-      <div id="detail-empty" class="muted">请从左侧选择一条到访记录查看详情并播放 10 秒无声片段。</div>
-      <div id="detail-content" style="display:none;">
-        <div id="detail-meta" class="muted"></div>
-        <video id="clip-player" controls muted playsinline></video>
-        <div id="no-clip-tip" class="muted" style="display:none;">该记录未关联本地视频片段。</div>
-        <div class="label-bar">
-          <button class="label-btn" data-label="路过">路过</button>
-          <button class="label-btn" data-label="停留">停留</button>
-          <button class="label-btn" data-label="进食">进食</button>
-          <button class="label-btn" data-label="看不清">看不清</button>
-        </div>
-        <div id="toast" class="toast"></div>
-      </div>
-    </section>
-  </main>
-
-  <script>
-    let allEvents = [];
-    let selectedId = null;
-
-    async function loadEvents() {
-      const sp = document.getElementById('f-species').value;
-      const st = document.getElementById('f-status').value;
-      const params = new URLSearchParams();
-      if (sp) params.set('species', sp);
-      if (st) params.set('status', st);
-      const res = await fetch('/api/events?' + params.toString());
-      const data = await res.json();
-      allEvents = data.events || [];
-      document.getElementById('count-info').textContent = `共 ${allEvents.length} 条记录`;
-      renderTable();
-      if (selectedId) {
-        const cur = allEvents.find(e => e.event_id === selectedId);
-        if (cur) renderDetail(cur);
-      } else if (allEvents.length > 0) {
-        selectEvent(allEvents[0].event_id);
-      }
-    }
-
-    function renderTable() {
-      const tbody = document.getElementById('event-tbody');
-      tbody.innerHTML = '';
-      for (const ev of allEvents) {
-        const tr = document.createElement('tr');
-        tr.className = 'row' + (ev.event_id === selectedId ? ' active' : '');
-        tr.onclick = () => selectEvent(ev.event_id);
-        tr.innerHTML = `
-          <td>${ev.started_at}</td>
-          <td><span class="badge ${ev.species}">${ev.species}</span></td>
-          <td>${Number(ev.duration_s).toFixed(1)}</td>
-          <td>${ev.max_count}</td>
-          <td><span class="badge ${ev.status}">${ev.status}</span></td>
-          <td>${ev.review_label || '<span class="muted">未复核</span>'}</td>
-        `;
-        tbody.appendChild(tr);
-      }
-    }
-
-    function selectEvent(eventId) {
-      selectedId = eventId;
-      renderTable();
-      const ev = allEvents.find(e => e.event_id === eventId);
-      if (ev) renderDetail(ev);
-    }
-
-    function renderDetail(ev) {
-      document.getElementById('detail-empty').style.display = 'none';
-      document.getElementById('detail-content').style.display = 'block';
-      document.getElementById('toast').textContent = '';
-      document.getElementById('detail-meta').innerHTML = `
-        <div><strong>事件编号：</strong>${ev.event_id} (${ev.source_kind})</div>
-        <div><strong>区域 / 物种：</strong>${ev.zone} / ${ev.species}（最大同框 ${ev.max_count}）</div>
-        <div><strong>时间段：</strong>${ev.started_at} ~ ${ev.ended_at}（${Number(ev.duration_s).toFixed(1)} 秒）</div>
-        <div><strong>状态：</strong>${ev.status}</div>
-      `;
-      const video = document.getElementById('clip-player');
-      const noClip = document.getElementById('no-clip-tip');
-      if (ev.clip_path) {
-        const name = ev.clip_path.split('/').pop();
-        video.style.display = 'block';
-        noClip.style.display = 'none';
-        video.src = '/clips/' + encodeURIComponent(name);
-      } else {
-        video.style.display = 'none';
-        video.removeAttribute('src');
-        noClip.style.display = 'block';
-      }
-      document.querySelectorAll('.label-btn').forEach(btn => {
-        btn.classList.toggle('selected', btn.dataset.label === ev.review_label);
-      });
-    }
-
-    async function submitReview(label) {
-      if (!selectedId) return;
-      const res = await fetch('/api/events/' + encodeURIComponent(selectedId) + '/review', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({review_label: label})
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        document.getElementById('toast').textContent = '保存失败：' + (data.error || res.status);
-        return;
-      }
-      document.getElementById('toast').textContent = `已标记为「${label}」并写入本地记录。`;
-      await loadEvents();
-    }
-
-    document.getElementById('btn-refresh').onclick = loadEvents;
-    document.getElementById('f-species').onchange = loadEvents;
-    document.getElementById('f-status').onchange = loadEvents;
-    document.querySelectorAll('.label-btn').forEach(btn => {
-      btn.onclick = () => submitReview(btn.dataset.label);
-    });
-    loadEvents();
-  </script>
-</body>
-</html>
-"""
 
 
 CALIBRATE_HTML = """<!doctype html>
@@ -888,6 +682,8 @@ class ReviewHTTPServer(ThreadingHTTPServer):
         self.store = store
         self.project_root = store.project_root.resolve()
         self.clips_abs_dir = clips_abs_dir.resolve()
+        self.review = Review(store, self.clips_abs_dir)
+        self.sample_root = self.project_root / "data" / "review_samples"
         self.config = config or PetVisionConfig(project_root=self.project_root)
         self.local_config_rel_path = ensure_relative_path(local_config_rel_path, self.project_root)
         self._detector: BaseDetector | None = detector
@@ -926,9 +722,12 @@ class ReviewHTTPServer(ThreadingHTTPServer):
             if base.parent.is_symlink() or base.is_symlink() or not base.is_dir():
                 continue
             for path in base.rglob("*"):
+                if path.is_relative_to(self.sample_root):
+                    continue
                 if path.suffix.lower() not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
                     continue
-                if not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(base):
+                if (not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(base)
+                        and path.stat().st_nlink == 1):
                     yield path
 
     def calibration_file(self, relative: str) -> Path:
@@ -1042,6 +841,7 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
     def _send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -1056,7 +856,10 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json_body(self, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any] | None:
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
         if length <= 0 or length > max_bytes:
             self._send_json({"error": "请求体为空或超过允许大小"}, HTTPStatus.BAD_REQUEST)
             return None
@@ -1081,6 +884,29 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
 
         if path in ("/calibrate", "/calibrate.html"):
             self._send_html(CALIBRATE_HTML)
+            return
+
+        if path in ("/api/day", "/api/samples") or path.startswith("/sample-video/"):
+            try:
+                review = self.server.review
+                if path == "/api/day":
+                    day = parse_qs(parsed.query).get("day", [review.clock().astimezone(SH).date().isoformat()])[0]
+                    self._send_json(review.report(day))
+                elif path == "/api/samples":
+                    feed = review.feed()
+                    data = review.samples(feed)
+                    for row in data["samples"]:
+                        row["playable"] = not row["expired"] and self._sample_path(row["sample_id"], feed) is not None
+                    self._send_json(data)
+                else:
+                    key = unquote(path[len("/sample-video/"):])
+                    media = self._sample_path(key)
+                    if media is None:
+                        self._send_json({"error": "录像不可用"}, HTTPStatus.NOT_FOUND)
+                    else:
+                        self._stream(*media)
+            except (ValueError, TypeError, KeyError, OverflowError):
+                self._send_json({"error": "日期或记录无效"}, HTTPStatus.BAD_REQUEST)
             return
 
         if path == "/api/events":
@@ -1126,7 +952,10 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/clips/"):
             raw_name = unquote(path[len("/clips/") :])
-            self._serve_clip(raw_name)
+            try:
+                self._serve_clip(raw_name)
+            except (TypeError, ValueError):
+                self._send_json({"error": "片段状态无效"}, HTTPStatus.BAD_REQUEST)
             return
 
         self._send_json({"error": "Not Found"}, HTTPStatus.NOT_FOUND)
@@ -1134,6 +963,27 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
+
+        if path.startswith(("/api/events/", "/api/samples/")):
+            if self.headers.get_content_type() != "application/json" or self.headers.get("Sec-Fetch-Site") == "cross-site":
+                self._send_json({"error": "仅限本地 JSON 请求"}, HTTPStatus.FORBIDDEN)
+                return
+
+        match = re.fullmatch(r"/api/samples/([^/]+)/annotation", path)
+        if match:
+            body = self._read_json_body()
+            if body is not None:
+                try:
+                    key = unquote(match[1])
+                    if ("decision" not in body and not self.server.review.history("sample", key)
+                            and self._sample_path(key) is None):
+                        raise Conflict("缺少可复核录像")
+                    self._send_json(self.server.review.annotate(key, body))
+                except Conflict as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+                except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
+                    self._send_json({"error": "请核对观察范围和标注"}, HTTPStatus.BAD_REQUEST)
+            return
 
         match = re.fullmatch(r"/api/events/([^/]+)/review", path)
         if match:
@@ -1159,21 +1009,17 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
-        label = str(body.get("review_label") or body.get("label") or "").strip()
-        if label not in VALID_REVIEW_LABELS:
-            self._send_json(
-                {"error": f"无效标签 '{label}'，可选值: {', '.join(VALID_REVIEW_LABELS)}"},
-                HTTPStatus.BAD_REQUEST,
-            )
-            return
-
+        if "label" in body:
+            body.setdefault("review_label", body["label"])
         try:
-            updated = self.server.store.update_review_label(event_id, label)
+            result = self.server.review.review(event_id, body)
+            self._send_json(dict(result, event=self.server.store.get_event(event_id).to_dict()))
+        except Conflict as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+        except (ValueError, TypeError):
+            self._send_json({"error": "无效复核"}, HTTPStatus.BAD_REQUEST)
         except KeyError:
-            self._send_json({"error": f"事件不存在: {event_id}"}, HTTPStatus.NOT_FOUND)
-            return
-
-        self._send_json({"event": updated.to_dict()})
+            self._send_json({"error": "事件不存在"}, HTTPStatus.NOT_FOUND)
 
     def _handle_calibration_load_frame(self) -> None:
         body = self._read_json_body(MAX_UPLOAD_BODY_BYTES)
@@ -1337,51 +1183,103 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "非法文件名"}, HTTPStatus.BAD_REQUEST)
             return
 
-        clip_path = (self.server.clips_abs_dir / raw_name).resolve()
+        root = self.server.clips_abs_dir
+        path = root / raw_name
+        if path.suffix.lower() not in VIDEO_EXTENSIONS or "\x00" in raw_name:
+            self._send_json({"error": "非法文件名"}, HTTPStatus.BAD_REQUEST)
+            return
+        expires = []
+        feed = self.server.review.feed()
+        for event in self.server.store.list_events():
+            if Path(event.clip_path).name == raw_name:
+                metadata = feed.get("events", {}).get(event.event_id, {})
+                clip = metadata.get("clip") or {}
+                if clip.get("status", "ready") != "ready":
+                    self._send_json({"error": "片段不可用"}, HTTPStatus.GONE)
+                    return
+                if clip.get("expires_at"):
+                    expires.append(instant(clip["expires_at"]))
+        self._stream(path, min(expires, default=None))
+
+    def _sample_path(self, key, feed=None):
+        if feed is None:
+            feed = self.server.review.feed()
+        rows = [s for s in feed.get("samples", []) if s["sample_id"] == key]
+        if len(rows) != 1 or not rows[0].get("valid"):
+            return None
+        sample = rows[0]
+        root = self.server.sample_root
+        relative = Path(sample.get("path") or "")
+        if relative.is_absolute() or ".." in relative.parts:
+            return None
+        path = self.server.project_root / relative
         try:
-            clip_path.relative_to(self.server.clips_abs_dir)
-        except ValueError:
-            self._send_json({"error": "拒绝访问目录外路径"}, HTTPStatus.FORBIDDEN)
+            if (path.suffix.lower() != ".mp4" or not path.is_relative_to(root)
+                    or path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1):
+                return None
+        except (OSError, RuntimeError):
+            return None
+        return path, instant(sample["expires_at"])
+
+    def _stream(self, path, expires):
+        try:
+            if path.resolve() != path or not path.is_file():
+                raise FileNotFoundError
+            # Open each directory without following links even during concurrent cleanup.
+            parent = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for part in path.parts[1:-1]:
+                    child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+                    os.close(parent)
+                    parent = child
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            finally:
+                os.close(parent)
+        except (OSError, RuntimeError):
+            self._send_json({"error": "片段不可用"}, HTTPStatus.NOT_FOUND)
             return
-
-        if not clip_path.exists() or not clip_path.is_file():
-            self._send_json({"error": "片段文件不存在"}, HTTPStatus.NOT_FOUND)
-            return
-
-        file_size = clip_path.stat().st_size
-        mime_type, _ = mimetypes.guess_type(str(clip_path))
-        content_type = mime_type or "video/mp4"
-
-        range_header = self.headers.get("Range")
-        if range_header and range_header.startswith("bytes="):
-            range_spec = range_header[len("bytes=") :].split(",")[0].strip()
-            start_s, end_s = range_spec.split("-", 1)
-            start = int(start_s) if start_s else 0
-            end = int(end_s) if end_s else file_size - 1
-            end = min(end, file_size - 1)
-            if start > end or start < 0:
-                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                self.end_headers()
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                self._send_json({"error": "拒绝访问"}, HTTPStatus.FORBIDDEN)
                 return
-            chunk_len = end - start + 1
-            self.send_response(HTTPStatus.PARTIAL_CONTENT)
-            self.send_header("Content-Type", content_type)
+            if expires and self.server.review.clock() >= expires:
+                self._send_json({"error": "已过期"}, HTTPStatus.GONE)
+                return
+            size = info.st_size
+            start, end = 0, size - 1
+            header = self.headers.get("Range")
+            if header:
+                match = re.fullmatch(r"bytes=(\d{0,18})-(\d{0,18})", header)
+                if not match or not any(match.groups()):
+                    start = size
+                elif match[1]:
+                    start = int(match[1])
+                    if match[2]:
+                        end = min(end, int(match[2]))
+                else:
+                    start = max(0, size - int(match[2]))
+                if start > end:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+            self.send_response(HTTPStatus.PARTIAL_CONTENT if header else HTTPStatus.OK)
+            if header:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-            self.send_header("Content-Length", str(chunk_len))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Type", mimetypes.guess_type(path)[0] or "video/mp4")
+            remaining = end - start + 1
+            self.send_header("Content-Length", str(remaining))
             self.end_headers()
-            with clip_path.open("rb") as fh:
-                fh.seek(start)
-                self.wfile.write(fh.read(chunk_len))
-            return
-
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(file_size))
-        self.end_headers()
-        with clip_path.open("rb") as fh:
-            self.wfile.write(fh.read())
+            fh.seek(start)
+            while remaining and (not expires or self.server.review.clock() < expires):
+                chunk = fh.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
 
 
 def create_review_server(
@@ -1392,12 +1290,17 @@ def create_review_server(
     config: PetVisionConfig | None = None,
     detector: BaseDetector | None = None,
     local_config_rel_path: str = DEFAULT_LOCAL_CONFIG_REL,
+    *, review_feed=dict, review_clock=None, sample_root="data/review_samples",
 ) -> ReviewHTTPServer:
     """创建本地复核与食盆标定 HTTP 服务器实例（便于 CLI 运行与 pytest 测试复用）。"""
     clips_path = Path(clips_dir)
     if not clips_path.is_absolute():
         clips_path = (store.project_root / ensure_relative_path(clips_path, store.project_root)).resolve()
-    return ReviewHTTPServer(
+    root = store.project_root / ensure_relative_path(sample_root, store.project_root)
+    if (root.resolve() != root or root.is_relative_to(clips_path.resolve())
+            or clips_path.resolve().is_relative_to(root)):
+        raise ValueError("抽样目录需独立且不经过符号链接")
+    server = ReviewHTTPServer(
         (host, port),
         store=store,
         clips_abs_dir=clips_path,
@@ -1405,3 +1308,8 @@ def create_review_server(
         detector=detector,
         local_config_rel_path=local_config_rel_path,
     )
+    server.sample_root = root
+    server.review.feed = review_feed
+    if review_clock:
+        server.review.clock = review_clock
+    return server
