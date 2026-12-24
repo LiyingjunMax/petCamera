@@ -136,6 +136,7 @@ def default_capture_factory(
         params.extend([int(n_threads_prop), int(decode_threads)])
 
     if source_kind == "rtsp":
+        params.extend([cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000])
         # OpenCV FFmpeg 后端通过环境变量设置 RTSP TCP 传输与超时（微秒）
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = f"rtsp_transport;{rtsp_transport}|stimeout;5000000"
         if params:
@@ -167,6 +168,7 @@ class VideoStreamReader:
         self.config = config
         self._capture_factory = capture_factory or default_capture_factory
         self._uses_default_factory = (capture_factory is None) or (capture_factory is default_capture_factory)
+        self.stop_requested = lambda: False
         self._clock = clock or time.monotonic
         self._sleep = sleep_fn or time.sleep
         self._max_runtime_s = max_runtime_s
@@ -295,6 +297,8 @@ class VideoStreamReader:
         startup_empty_reads = 0
 
         def _runtime_exceeded() -> bool:
+            if self.stop_requested():
+                return True
             if self._max_runtime_s is None:
                 return False
             return (self._clock() - start_clock) >= self._max_runtime_s
@@ -338,7 +342,6 @@ class VideoStreamReader:
                         if downtime > self.stats.max_frame_gap_s:
                             self.stats.max_frame_gap_s = downtime
                         disconnect_started_clock = None
-                        backoff_s = self.config.reconnect_initial_delay_s
                         yield StreamEvent(
                             kind="reconnected",
                             timestamp_s=round(now_c - start_clock, 3),
@@ -386,6 +389,7 @@ class VideoStreamReader:
                     backoff_s = min(backoff_s * 2.0, self.config.reconnect_max_delay_s)
                     continue
 
+                backoff_s = self.config.reconnect_initial_delay_s
                 session_got_valid_frame = True
                 startup_empty_reads = 0
 

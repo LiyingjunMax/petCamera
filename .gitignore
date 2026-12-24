@@ -78,3 +78,6 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Private trial samples and temporary encodes
+.petvision-samples/

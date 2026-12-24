@@ -195,6 +195,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    from petvision.daemon import command
+    service = sub.add_parser("service", help="常驻采集及独立检查")
+    service.add_argument("action", choices=["capture", "watch", "disable", "enable"])
+    service.add_argument("--config")
+    service.add_argument("--fixed", action="store_true")
+    service.add_argument("--first-trial", action="store_true")
+    service.add_argument("--once", action="store_true")
+    service.set_defaults(func=command)
+
     # check-env
     p_env = sub.add_parser("check-env", help="一键检查 PV-01 开发环境、局域网与硬件解码能力")
     p_env.add_argument("--json", action="store_true", help="以 JSON 格式输出核查结果")

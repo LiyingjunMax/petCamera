@@ -1,0 +1,16 @@
+[Unit]
+Description=PetVision %i
+
+[Service]
+WorkingDirectory=%h/petvision
+ExecStart=%h/petvision/.venv/bin/petvision service %i --config private/petvision.local.yaml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=default.target

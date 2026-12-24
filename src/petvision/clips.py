@@ -271,6 +271,12 @@ class FrameRingBuffer:
         if session in self._active_sessions:
             self._active_sessions.remove(session)
 
+    def reset(self):
+        """Drop pre-roll at a stream boundary."""
+        with self._cond:
+            self._frames.clear()
+            self._total_bytes = 0
+
     def snapshot_frames(self, start_s: float | None = None, end_s: float | None = None) -> list[BufferedFrame]:
         """返回当前缓冲中位于 [start_s, end_s] 区间内的帧快照。"""
         with self._cond:

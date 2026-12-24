@@ -107,7 +107,7 @@ class EventStore:
                         max_count=excluded.max_count,
                         clip_path=CASE WHEN excluded.clip_path != '' THEN excluded.clip_path ELSE events.clip_path END,
                         status=excluded.status,
-                        review_label=excluded.review_label
+                        review_label=CASE WHEN events.review_label != '' THEN events.review_label ELSE excluded.review_label END
                     """,
                     (
                         clean.event_id,

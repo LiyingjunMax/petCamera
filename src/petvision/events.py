@@ -108,6 +108,15 @@ class EventTracker:
     def closed_events(self) -> list[VisitEvent]:
         return list(self._closed_events)
 
+    def active_tracks(self):
+        return tuple(self._tracks.values())
+
+    def checkpoints(self):
+        return [self._make_event(t, "interrupted") for t in self._tracks.values() if t.confirmed]
+
+    def discard_closed(self):
+        self._closed_events.clear()
+
     def attach_clip_path(self, event_id: str, clip_rel_path: str) -> None:
         """为进行中或已结算的事件绑定相对片段路径。"""
         for track in self._tracks.values():
