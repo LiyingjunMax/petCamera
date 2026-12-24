@@ -101,6 +101,7 @@ class Sampler:
         self.pool = ThreadPoolExecutor(1)
         self.future = None
         self.row = None
+        self.last_input_s = None
         self.frames = []
         self.bytes = 0
         self.bounds = [
@@ -131,16 +132,17 @@ class Sampler:
                 self.save(r, "missed", "busy")
                 continue
             self.row = r
+            self.last_input_s = None
             r.update(run_id=self.run_id, valid_start=iso(t))
             self.save(r, "recording", "")
         if not self.row:
             return
-        if self.frames:
-            delta = t - self.frames[-1].timestamp_s
-            if delta < 0.499999:
-                return
-            if delta > 1:
-                return self.finish("gap")
+        # Even frames skipped by the JPEG rate limit prove input continuity.
+        if self.last_input_s is not None and t - self.last_input_s > 1:
+            return self.finish("gap")
+        self.last_input_s = t
+        if self.frames and t - self.frames[-1].timestamp_s < 0.499999:
+            return
         if (
             self.quota < MiB
             or shutil.disk_usage(self.db.store.project_root).free
@@ -171,6 +173,7 @@ class Sampler:
             return
         r, frames = self.row, self.frames
         self.row, self.frames, self.bytes = None, [], 0
+        self.last_input_s = None
         if len(frames) < 2 or reason == "space":
             return self.save(r, "missed", reason)
         self.save(r, "encoding", reason)

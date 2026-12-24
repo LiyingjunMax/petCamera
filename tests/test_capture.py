@@ -254,6 +254,47 @@ def test_sample(db, tmp_path):
     assert not db.store.list_events()
 
 
+@pytest.mark.parametrize("jitter,expected_frames", [(0.4998, 545), (0.5002, 546)])
+def test_sample_jitter_full_window(db, tmp_path, jitter, expected_frames):
+    plan(db, 0, "z")
+    s = Sampler(db, "r", PetVisionConfig(project_root=tmp_path).zone.polygon, 0)
+    row = s.todo[0]
+    start = epoch(row["started_at"])
+    for i in range(5):
+        s.frame(start + i * 0.55, image)
+    offset = 2.2 + jitter
+    while offset < 300:
+        s.frame(start + offset, image)
+        offset += 0.55
+    s.frame(start + 300, image)
+    s.close()
+    result = db.get("sample", row["sample_id"])
+    assert (result["status"], result["reason"]) == ("ready", "end")
+    assert result["duration_s"] == 300
+    info = verify_clip_decodable(tmp_path / result["path"])
+    assert info.ok and info.audio_streams == 0
+    assert info.nb_frames == expected_frames
+    assert info.duration_s == pytest.approx(300, abs=0.05)
+
+
+@pytest.mark.parametrize("interval,reason", [(1.0, "stop"), (1.0002, "gap")])
+def test_sample_gap_after_skipped_frame(db, tmp_path, interval, reason):
+    plan(db, 0, "z")
+    s = Sampler(db, "r", PetVisionConfig(project_root=tmp_path).zone.polygon, 0)
+    first, second = s.todo[:2]
+    start = epoch(first["started_at"])
+    for offset in (0, 0.5, 0.75):
+        s.frame(start + offset, image)
+    assert len(s.frames) == 2
+    s.frame(start + 0.75 + interval, image)
+    s.finish("stop")
+    s.future.result(timeout=5)
+    assert db.get("sample", first["sample_id"])["reason"] == reason
+    s.frame(epoch(second["started_at"]), image)
+    assert s.row is second and len(s.frames) == 1
+    s.close()
+
+
 def test_loopback(db):
     # One bound ephemeral listener. Force disconnects, consume through FFmpeg.
     jpeg = cv2.imencode(".jpg", image)[1].tobytes()
