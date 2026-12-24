@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from petvision.cli import main
+from petvision.clips import BufferedFrame
 from petvision.config import PetVisionConfig
 from petvision.continuity import (
     Continuity,
@@ -23,7 +24,7 @@ from petvision.daemon import Capture, recover
 from petvision.events import VisitEvent
 from petvision.pipeline import PetVisionPipeline
 from petvision.sampling import plan, Sampler, expire, DIR
-from petvision.selection import Selector, verify_clip_decodable
+from petvision.selection import Selector, encode, verify_clip_decodable
 from petvision.storage import EventStore
 
 image = np.random.default_rng(3).integers(0, 255, (64, 96, 3), np.uint8)
@@ -182,6 +183,28 @@ def test_choice(db, tmp_path, seconds, action, reason, monkeypatch):
     recover(db, p.clip_recorder)
     recover(db, p.clip_recorder)
     assert db.store.get_event(key).review_label == "进食"
+
+
+@pytest.mark.parametrize(
+    "count,duration,limit",
+    [
+        (38, 10, None),
+        (41, 10, None),
+        (468, 299.0355143547058, 512 * 1024**2),
+        (550, 299.5874960422516, 512 * 1024**2),
+    ],
+)
+def test_fractional_rate_preserves_frames_and_duration(tmp_path, count, duration, limit):
+    jpeg = cv2.imencode(".jpg", image)[1].tobytes()
+    h, w = image.shape[:2]
+    frames = [BufferedFrame(i * duration / count, jpeg, w, h) for i in range(count)]
+    path = tmp_path / "fractional.tmp.mp4"
+    encode(path, frames, duration, limit)
+    info = verify_clip_decodable(path)
+    assert info.ok, info.error
+    assert info.nb_frames == count
+    assert info.duration_s == pytest.approx(duration, abs=0.05)
+    assert info.audio_streams == 0
 
 
 def test_plan_expiry(db, tmp_path):

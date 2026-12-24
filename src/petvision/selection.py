@@ -17,6 +17,8 @@ def encode(path, frames, duration, limit=None):
     """Encode every source frame once. No fps filter or audio stream."""
     if len(frames) < 2 or duration <= 0:
         raise ValueError("short")
+    # Pin both rates so FFmpeg cannot infer a different output cadence for MJPEG.
+    rate = str(len(frames) / duration)
     args = ["prlimit", f"--fsize={limit}", "--"] if limit else []
     args += [
         "ffmpeg",
@@ -27,7 +29,7 @@ def encode(path, frames, duration, limit=None):
         "-f",
         "mjpeg",
         "-framerate",
-        str(len(frames) / duration),
+        rate,
         "-i",
         "pipe:0",
         "-an",
@@ -41,6 +43,8 @@ def encode(path, frames, duration, limit=None):
         "veryfast",
         "-pix_fmt",
         "yuv420p",
+        "-r",
+        rate,
         "-n",
         str(path),
     ]
