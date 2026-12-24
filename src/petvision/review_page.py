@@ -19,7 +19,7 @@ p{margin:6px 0}#error{position:sticky;top:0;background:#fff6dc}label{display:inl
 <main></main>
 <script>
 const $=q=>document.querySelector(q), main=$('main'), day=$('#day');
-const names={cat:'猫',dog:'狗',unknown:'未知',count:'到访',system:'系统',manual:'补记',seconds:'停留秒数',confirmed:'人工确认进食',suspected:'自动疑似进食',pending:'全部待复核',unclear:'看不清',valid:'有效',gap:'采集缺口',ready:'可回看',missing:'丢失或缺片',expired:'已过期',interrupted:'已中断',pendingClip:'生成中',generating:'生成中',completed:'已结束',merged:'已合并',duplicate:'重复补记',empty:'无到访',visits:'有到访'};
+const names={cat:'猫',dog:'狗',unknown:'未知',count:'到访',system:'系统',manual:'补记',seconds:'停留秒数',confirmed:'人工确认进食',suspected:'自动疑似进食',pending:'全部待复核',unclear:'看不清',valid:'有效',gap:'采集缺口',partial:'画面不足',ready:'可回看',missing:'丢失或缺片',expired:'已过期',interrupted:'已中断',pendingClip:'生成中',generating:'生成中',completed:'已结束',merged:'已合并',duplicate:'重复补记',empty:'无到访',visits:'有到访'};
 const nameOf=x=>Object.hasOwn(names,x)?names[x]:x;
 function el(parent,tag,text,cls){
  const e=document.createElement(tag);parent.append(e);
@@ -96,7 +96,7 @@ function list(rows,parent=main){
   el(card,'p','短片 '+(c.status==='pending'?'生成中':nameOf(c.status))+' '+(c.duration_s?range(c)+' · '+c.duration_s+' 秒':'')+' '+(c.strategy||'')+' '+(c.fallback_reason?'回退原因 '+c.fallback_reason:c.reason||''));
   for(const r of v.evidence||[])el(card,'small','动作 '+range(r)+' 可见度 '+(r.visibility??v.visibility??'未知'));
   if(c.covered===false||v.evidence?.length&&c.covered==null)el(card,'p','短片未完整覆盖动作或无法核验，请勿据此判为路过。','warn');
-  if(c.status==='ready')play(card,'/clips/'+encodeURIComponent(c.name));
+  if(c.status==='ready'||c.status==='partial')play(card,'/clips/'+encodeURIComponent(c.name));
   for(const [key,choices] of [['human_species',['cat','dog','看不清']],['review_label',['进食','路过','停留','看不清']]]){
    const line=el(card,'p',null,'line');el(line,'span',key==='human_species'?'人工物种':'人工行为');
    for(const value of choices)button(line,nameOf(value),async()=>{await api('/api/events/'+encodeURIComponent(v.event_id)+'/review',{revision:v.revision,[key]:value});await load()},value===v[key])
@@ -124,7 +124,7 @@ function sample(s){
    return ()=>({started_at:start.value,ended_at:end.value})
   }
   function add(v={}){
-   const f=el(fields,'fieldset'),read=times(f,v.started_at?v:s.valid[0]),zone=field(f,'区域',v.zone||'food_bowl');
+   const f=el(fields,'fieldset'),read=times(f,v.started_at?v:s.valid[0]),zone=field(f,'区域',v.zone||s.zone||'food_bowl');
    const sp=select(f,['unknown','cat','dog','看不清'],v.species),behavior=select(f,['','进食','停留','路过','看不清'],v.behavior);
    const complete=el(el(f,'label','整次可见'),'input');complete.type='checkbox';complete.checked=v.complete??true;
    const actions=el(f,'div');

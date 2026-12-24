@@ -11,7 +11,7 @@ from petvision.config import VALID_REVIEW_LABELS, load_config
 from petvision.env_check import main_check_env
 from petvision.pipeline import PetVisionPipeline
 from petvision.retention import RetentionManager
-from petvision.review_web import create_review_server
+from petvision.capture_feed import integrated_server, evaluate_run
 from petvision.soak import SoakTestConfig, infer_source_kind, run_soak_test
 from petvision.storage import EventStore
 from petvision.telemetry import ResidentMonitor
@@ -152,13 +152,7 @@ def _cmd_serve_review(args: argparse.Namespace) -> int:
     store = EventStore(cfg.project_root, cfg.storage.sqlite_path, cfg.storage.jsonl_path)
     host = args.host or cfg.review_web.host
     port = args.port if args.port is not None else cfg.review_web.port
-    server = create_review_server(
-        store,
-        clips_dir=cfg.clips.dir,
-        host=host,
-        port=port,
-        config=cfg,
-    )
+    server = integrated_server(store, cfg, host, port)
     print(f"PetVision 本地 Web 服务已启动（按 Ctrl+C 停止）:")
     print(f"  - 到访复核台     : http://{host}:{port}/")
     print(f"  - 食盆区域标定页 : http://{host}:{port}/calibrate")
@@ -168,6 +162,16 @@ def _cmd_serve_review(args: argparse.Namespace) -> int:
         print("\n本地 Web 服务已停止。")
     finally:
         server.server_close()
+    return 0
+
+
+def _cmd_evaluate_review(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config, project_root=args.project_root)
+    store = EventStore(cfg.project_root, cfg.storage.sqlite_path, cfg.storage.jsonl_path)
+    result = evaluate_run(store, cfg, args.run_id, args.split)
+    if not result["metrics"]["detected"]["denominator"]:
+        result["message"] = "样本不足"
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
@@ -202,7 +206,14 @@ def build_parser() -> argparse.ArgumentParser:
     service.add_argument("--fixed", action="store_true")
     service.add_argument("--first-trial", action="store_true")
     service.add_argument("--once", action="store_true")
+    service.add_argument("--consumer-port", type=int, help="独立检查本机流消费者数量的 API 端口")
     service.set_defaults(func=command)
+
+    evaluation = sub.add_parser("evaluate-review", help="核对已结算样本的原始检测与独立标注")
+    evaluation.add_argument("--config")
+    evaluation.add_argument("--run-id", required=True)
+    evaluation.add_argument("--split", choices=["holdout", "tuning"], required=True)
+    evaluation.set_defaults(func=_cmd_evaluate_review)
 
     # check-env
     p_env = sub.add_parser("check-env", help="一键检查 PV-01 开发环境、局域网与硬件解码能力")

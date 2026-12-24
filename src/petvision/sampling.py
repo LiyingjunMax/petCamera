@@ -12,6 +12,7 @@ import cv2
 from petvision.clips import BufferedFrame
 from petvision.continuity import iso, epoch, uid, DAY
 from petvision.selection import encode, MiB
+from petvision.observations import crop_center
 from petvision.stream import downsample_frame_for_analysis
 
 DIR = ".petvision-samples"
@@ -94,7 +95,8 @@ def expire(db, now):
 
 
 class Sampler:
-    def __init__(self, db, run_id, polygon, now, quota=QUOTA):
+    def __init__(self, db, run_id, polygon, now, quota=QUOTA, bowl=None):
+        self.bowl = bowl
         self.db, self.run_id, self.quota = db, run_id, quota
         self.pool = ThreadPoolExecutor(1)
         self.future = None
@@ -147,9 +149,15 @@ class Sampler:
             return self.finish("space")
         h, w = frame.shape[:2]
         (l, r), (a, b) = self.bounds
-        small = downsample_frame_for_analysis(
-            frame[int(a * h) : int(b * h), int(l * w) : int(r * w)], 480
-        )
+        rect = (int(l * w), int(a * h), int(r * w), int(b * h))
+        left, top, right, bottom = rect
+        if not self.frames:
+            self.row.update(
+                crop=rect, bowl_center=crop_center(self.bowl, frame.shape, rect)
+            )
+        elif self.row["crop"] != rect:
+            return self.finish("geometry_changed")
+        small = downsample_frame_for_analysis(frame[top:bottom, left:right], 480)
         ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 70])
         if not ok or self.bytes + buf.size > 16 * MiB:
             return self.finish("budget")

@@ -105,6 +105,7 @@ class ZoneConfig:
         ]
     )
     camera_shift: CameraShiftConfig = field(default_factory=CameraShiftConfig)
+    bowl_center: tuple[float, float] | None = None
 
 
 @dataclass

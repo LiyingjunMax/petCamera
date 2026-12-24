@@ -73,7 +73,7 @@ def describe_clip(event, root, now):
     state = clip.get("status") or ("ready" if name else "missing")
     if clip.get("expires_at") and now >= instant(clip["expires_at"]):
         state = "expired"
-    if state == "ready":
+    if state in ("ready", "partial"):
         path = root / name
         if not name or path.is_symlink() or not path.is_file():
             state = "missing"
@@ -85,7 +85,7 @@ def describe_clip(event, root, now):
         a, b = span(clip)
         clip["duration_s"] = (b - a).total_seconds()
         if event.get("evidence"):
-            clip["covered"] = state == "ready" and all(
+            clip["covered"] = state in ("ready", "partial") and all(
                 a <= x and y <= b for x, y in map(span, event["evidence"])
             )
     return clip
@@ -257,7 +257,7 @@ class Review:
                     row[field] = metadata[field]
             row.setdefault("origin", "original")
             row["rerun"] = bool(row.get("rerun") or row["origin"] != "original")
-            if row.get("calibrated") is False:
+            if row.get("calibrated") is False and row.get("behavior") == "eating":
                 row.update(behavior="unknown", evidence=[])
             row.update(source="system", revision=0)
             row.update(records.get(("event", ev.event_id), {}))
@@ -412,5 +412,5 @@ class Review:
 
 
 def public_sample(sample):
-    return {k: sample[k] for k in ("sample_id", "batch_id", "run_id", "started_at", "ended_at",
+    return {k: sample[k] for k in ("sample_id", "batch_id", "run_id", "zone", "duration_s", "started_at", "ended_at",
                                     "valid", "expires_at", "status", "reason") if k in sample}

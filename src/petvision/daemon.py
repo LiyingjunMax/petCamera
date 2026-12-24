@@ -2,26 +2,55 @@
 
 import hashlib
 import json
+import re
+from http.client import HTTPConnection
+from urllib.parse import urlsplit
 import signal
 import time
 from dataclasses import asdict
 from pathlib import Path
 
 from petvision.config import load_config
-from petvision.continuity import Records, Continuity, health, reports
+from petvision.continuity import Records, Continuity, health, reports, iso
 from petvision.events import VisitEvent, aggregate_zone_detections
+from petvision.observations import Observations
+from petvision.behavior import VERSION
 from petvision.pipeline import PetVisionPipeline
 from petvision.sampling import Sampler, plan, expire
 from petvision.selection import Selector, verify_clip_decodable
 from petvision.storage import EventStore
 
 
+def consumer_probe(port, source):
+    """Read only the configured local stream. Do not follow redirects or persist the payload."""
+    name = urlsplit(source).path.strip("/")
+    if not name or not 1 <= port <= 65535:
+        raise ValueError("consumer probe config")
+    connection = HTTPConnection("127.0.0.1", port, timeout=0.5)
+    try:
+        connection.request("GET", "/api/streams")
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("consumer API unavailable")
+        consumers = json.loads(response.read(1024 * 1024))[name]["consumers"]
+        if consumers is None:
+            return False
+        if not isinstance(consumers, list):
+            raise ValueError("consumer response")
+        return bool(consumers)
+    finally:
+        connection.close()
+
+
 def recover(db, rec):
+    db.store._sync_jsonl()
     for key, row in db.all("checkpoint").items():
         if not row:
             continue
         if not db.store.get_event(key):
             db.store.save_event(VisitEvent(**row["event"]))
+        if row.get("prediction") and not db.get("prediction", key):
+            db.save(("prediction", key, row["prediction"]))
         if not db.get("clip", key):
             db.save(
                 (
@@ -39,8 +68,6 @@ def recover(db, rec):
     for key, row in db.all("clip").items():
         if row["status"] != "pending":
             continue
-        import re
-
         if not re.fullmatch("ev_[0-9a-f]{12}", key):
             continue
         (rec.clips_abs_dir / f".{key}.tmp.mp4").unlink(missing_ok=True)
@@ -57,6 +84,12 @@ def recover(db, rec):
                 db.store.update_clip_path(key, row["path"])
                 row["status"] = "ready" if row["duration_s"] == 10 else "partial"
         db.save(("clip", key, row))
+    old = db.get("live")
+    if old:
+        info = db.get("run", old["run_id"])
+        if info and "ended_at" not in info:
+            info.update(ended_at=old.get("last"), interrupted=True)
+            db.save(("run", info["run_id"], info))
 
 
 class Capture:
@@ -80,9 +113,21 @@ class Capture:
             db, version, cfg.zone.name, wall(), period, cfg.source.stall_timeout_s
         )
         run = self.log.s["run_id"]
+        self.run_info = dict(
+            run_id=run,
+            version=VERSION,
+            zone=cfg.zone.name,
+            started_at=self.log.s["boot"],
+            confirm_seconds=cfg.events.confirm_seconds,
+            leave_seconds=cfg.events.leave_seconds,
+        )
+        db.save(("run", run, self.run_info))
         self.selector = Selector(db, pipeline.clip_recorder, run, smart=smart)
-        self.sample = Sampler(db, run, cfg.zone.polygon, wall())
-        self.observe = observe
+        self.analysis = Observations(cfg.zone, run)
+        self.sample = Sampler(
+            db, run, cfg.zone.polygon, wall(), bowl=self.analysis.bowl
+        )
+        self.observe = observe or self.analysis
         self.manual = False
 
         # Compare each buffered frame, even when inference runs at lower fps.
@@ -97,6 +142,8 @@ class Capture:
     def finish(self, events):
         for ev in events:
             self.db.store.save_event(ev)
+            if self.observe is self.analysis:
+                self.db.save(("prediction", ev.event_id, self.analysis.summary(ev)))
             self.selector.finish(ev)
             self.db.save(("checkpoint", ev.event_id, None))
         self.p.tracker.discard_closed()
@@ -105,6 +152,7 @@ class Capture:
         self.log.interrupt(reason, self.wall(), self.clock(), stop)
         self.finish(self.p.tracker.handle_stream_interrupted())
         self.selector.active.clear()
+        self.analysis.prune(set())
         ring = self.p.ring_buffer
         ring.reset()
         self.sample.finish(reason)
@@ -147,9 +195,11 @@ class Capture:
                 self.finish(out.closed_events)
                 tracks = p.tracker.active_tracks()
                 ids = {tr.event_id for tr in tracks}
+                self.analysis.prune(ids)
                 for key in set(self.selector.active) - ids:
                     del self.selector.active[key]
                 for tr in tracks:
+                    failed = False
                     try:
                         evidence = (
                             list(self.observe(tr, pkt, dets))
@@ -157,13 +207,26 @@ class Capture:
                             else []
                         )
                     except Exception:
+                        failed = True
                         evidence = []
                     self.selector.observe(tr, p.ring_buffer, t, evidence)
+                    if failed:
+                        choice = self.selector.active[tr.event_id]
+                        choice.best = []
+                        choice.reason = "analysis_failed"
                 rows = [
                     (
                         "checkpoint",
                         ev.event_id,
-                        dict(run_id=self.log.s["run_id"], event=ev.to_dict()),
+                        dict(
+                            run_id=self.log.s["run_id"],
+                            event=ev.to_dict(),
+                            prediction=(
+                                self.analysis.summary(ev)
+                                if self.observe is self.analysis
+                                else None
+                            ),
+                        ),
                     )
                     for ev in p.tracker.checkpoints()
                 ]
@@ -179,6 +242,9 @@ class Capture:
             self.gap("manual" if self.manual else "stop", True)
             self.selector.close()
             self.sample.close()
+
+            self.run_info.update(ended_at=iso(self.wall()))
+            self.db.save(("run", self.run_info["run_id"], self.run_info))
 
 
 def command(args):
@@ -205,14 +271,16 @@ def command(args):
                     reports(db)
                     return True
 
+                probes = {"reports": settle, "cleanup": lambda: expire(db, time.time())}
+                if args.consumer_port is not None:
+                    probes["consumers"] = lambda: consumer_probe(
+                        args.consumer_port, cfg.source.uri
+                    )
                 health(
                     db,
                     time.time(),
                     marker.exists(),
-                    probes={
-                        "reports": settle,
-                        "cleanup": lambda: expire(db, time.time()),
-                    },
+                    probes=probes,
                 )
 
                 if args.once:

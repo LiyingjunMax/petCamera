@@ -155,6 +155,8 @@ class Selector:
                 c.complete = t >= start + 10 and full(fs, start, start + 10)
             elif t >= start + 10 and full(c.fixed, start, start + 10):
                 c.complete = True
+        if c.reason == "analysis_failed":
+            return
         if not self.smart:
             c.reason = "fixed_mode"
             return
@@ -167,7 +169,8 @@ class Selector:
         visible = 0
         for a, b, v, eating in c.evidence:
             weight = max(0, min(b, t) - max(a, fs[0].timestamp_s)) * v
-            visible += weight
+            if not eating:
+                visible += weight
             if eating and weight > 0:
                 actions.append((max(a, fs[0].timestamp_s), min(b, t)))
         action = sum(b - a for a, b in merge(actions))

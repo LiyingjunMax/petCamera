@@ -50,6 +50,7 @@ detector:
 
 # 固定机位食盆区域配置（归一化坐标 0.0 ~ 1.0，顺时针或逆时针多边形顶点）
 zone:
+  bowl_center: null  # 仅填写已校准的完整画面归一化 [x, y]。未校准时不判断进食。
   name: "food_bowl"
   polygon:
     - [0.20, 0.45]

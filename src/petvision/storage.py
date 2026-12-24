@@ -6,6 +6,8 @@ import json
 import os
 import sqlite3
 import threading
+import tempfile
+from contextlib import closing
 from pathlib import Path
 
 from petvision.config import VALID_REVIEW_LABELS, ensure_relative_path
@@ -78,12 +80,23 @@ class EventStore:
 
     def _sync_jsonl(self) -> None:
         """将当前数据库记录原子同步写入 JSONL 文件（按 started_at 升序），保证双端一致。"""
-        events = self.list_events(ascending=True)
-        self.jsonl_abs_path.parent.mkdir(parents=True, exist_ok=True)
-        lines = [json.dumps(ev.to_dict(), ensure_ascii=False) for ev in events]
-        tmp_path = self.jsonl_abs_path.with_name(f"{self.jsonl_abs_path.name}.tmp")
-        tmp_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
-        os.replace(tmp_path, self.jsonl_abs_path)
+        # Serialize export snapshots across the review and capture processes.
+        # A crash between SQL commit and export is repaired at capture startup.
+        dest = self.jsonl_abs_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent,
+                                             prefix=".events-", delete=False) as f:
+                temp = Path(f.name)
+                try:
+                    for row in conn.execute("SELECT * FROM events ORDER BY started_at,rowid"):
+                        f.write(json.dumps(self._row_to_event(row).to_dict(), ensure_ascii=False) + "\n")
+                    f.close()
+                    os.replace(temp, dest)
+                finally:
+                    temp.unlink(missing_ok=True)
+            conn.commit()
 
     def save_event(self, event: VisitEvent) -> VisitEvent:
         """保存或更新单条到访记录，同步更新 SQLite 与 JSONL。"""

@@ -267,6 +267,9 @@ def health(db, now, disabled=False, notify=lambda item: None, probes=None, stall
         states["coverage"] = "disabled" if disabled else state
     if probes:
         for name, probe in probes.items():
+            if disabled and name == "consumers":
+                states[name] = "disabled"
+                continue
             try:
                 states[name] = "ok" if probe() else "down"
             except Exception:
