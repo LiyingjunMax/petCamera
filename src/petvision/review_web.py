@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
 import json
 import mimetypes
@@ -94,12 +95,26 @@ def format_zone_yaml_snippet(zone_name: str, polygon: list[tuple[float, float]])
     return "\n".join(lines) + "\n"
 
 
+def _web_relative_path(raw: str) -> str:
+    """在访问文件系统前仅按相对路径语法校验 HTTP 输入。"""
+    path = PurePosixPath(raw.strip().replace("\\", "/"))
+    if not path.parts or path.is_absolute() or ".." in path.parts or ":" in raw or "\x00" in raw:
+        raise ValueError("请提供合法的项目相对路径")
+    return path.as_posix()
+
+
+def _frame_index(value: object) -> int:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= 2**31 - 1:
+        raise ValueError("frame_index 必须为非负 32 位有符号整数")
+    return value
+
+
 def validate_private_config_target(project_root: Path, target_rel: str) -> tuple[str, Path]:
     """确保标定结果仅允许写入工作区 private/ 下的 YAML 文件，绝不污染示例配置。"""
     raw = (target_rel or DEFAULT_LOCAL_CONFIG_REL).strip()
-    safe_rel = ensure_relative_path(raw, project_root)
-    if not safe_rel:
-        safe_rel = DEFAULT_LOCAL_CONFIG_REL
+    safe_rel = _web_relative_path(raw or DEFAULT_LOCAL_CONFIG_REL)
     posix = PurePosixPath(safe_rel)
     if posix.parts[0] != "private":
         raise ValueError(
@@ -107,17 +122,21 @@ def validate_private_config_target(project_root: Path, target_rel: str) -> tuple
         )
     if posix.suffix.lower() not in (".yaml", ".yml"):
         raise ValueError(f"目标配置文件必须为 .yaml 或 .yml 后缀: {safe_rel}")
-    abs_path = (project_root / safe_rel).resolve()
-    private_root = (project_root / "private").resolve()
-    try:
-        abs_path.relative_to(private_root)
-    except ValueError as exc:
-        raise ValueError(f"拒绝写入 private/ 目录之外的路径: {safe_rel}") from exc
+    abs_path = project_root
+    for part in posix.parts:
+        abs_path = abs_path / part
+        if abs_path.is_symlink():
+            raise ValueError("私有配置路径不能包含符号链接")
+    if abs_path.resolve() != abs_path.absolute():
+        raise ValueError("拒绝重定向的私有配置路径")
+    if abs_path.exists() and (not abs_path.is_file() or abs_path.stat().st_nlink != 1):
+        raise ValueError("目标配置必须为独立的普通文件")
     return safe_rel, abs_path
 
 
 def _extract_first_frame_ffmpeg(video_path: Path, frame_index: int = 0) -> np.ndarray | None:
     """当 OpenCV 无法直接解码视频（如部分 HEVC MKV）时，使用 FFmpeg 抽取单帧。"""
+    frame_index = _frame_index(frame_index)
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return None
@@ -126,8 +145,12 @@ def _extract_first_frame_ffmpeg(video_path: Path, frame_index: int = 0) -> np.nd
         "-nostdin",
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts",
         "-i",
-        str(video_path),
+        str(video_path.resolve(strict=True)),
         "-map",
         "0:v:0",
     ]
@@ -195,9 +218,11 @@ def extract_reference_frame_from_bytes(
             raise ValueError(f"无法解码上传的图片: {clean_name}")
         return frame, "image"
 
-    if suffix in VIDEO_EXTENSIONS:
+    for extension in VIDEO_EXTENSIONS:
+        if suffix != extension:
+            continue
         with tempfile.TemporaryDirectory(prefix="petvision_cal_") as tmp_dir:
-            tmp_file = Path(tmp_dir) / f"input{suffix}"
+            tmp_file = Path(tmp_dir) / f"input{extension}"
             tmp_file.write_bytes(raw_bytes)
             return extract_reference_frame_from_path(tmp_file, frame_index=frame_index)
 
@@ -864,7 +889,7 @@ class ReviewHTTPServer(ThreadingHTTPServer):
         self.project_root = store.project_root.resolve()
         self.clips_abs_dir = clips_abs_dir.resolve()
         self.config = config or PetVisionConfig(project_root=self.project_root)
-        self.local_config_rel_path = local_config_rel_path
+        self.local_config_rel_path = ensure_relative_path(local_config_rel_path, self.project_root)
         self._detector: BaseDetector | None = detector
         self._detector_lock = threading.Lock()
         self._frames_lock = threading.Lock()
@@ -895,28 +920,31 @@ class ReviewHTTPServer(ThreadingHTTPServer):
             self._detector = YoloxOnnxDetector(self.config.detector, model_abs)
             return self._detector
 
-    def list_calibration_sources(self) -> list[dict[str, str]]:
-        """列出工作区内安全的图片/视频参考素材（仅扫描 private/ 与 data/sample_assets/）。"""
-        candidates: list[dict[str, str]] = []
-        scan_dirs = [
-            self.project_root / "private",
-            self.project_root / "data" / "sample_assets",
-        ]
-        for base in scan_dirs:
-            if not base.exists() or not base.is_dir():
+    def _calibration_files(self) -> Iterator[Path]:
+        """仅枚举受管目录中的普通素材文件，rglob 默认不进入符号链接目录。"""
+        for base in (self.project_root / "private", self.project_root / "data" / "sample_assets"):
+            if base.parent.is_symlink() or base.is_symlink() or not base.is_dir():
                 continue
-            for p in sorted(base.rglob("*")):
-                if not p.is_file():
+            for path in base.rglob("*"):
+                if path.suffix.lower() not in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS:
                     continue
-                suffix = p.suffix.lower()
-                if suffix in IMAGE_EXTENSIONS:
-                    kind = "image"
-                elif suffix in VIDEO_EXTENSIONS:
-                    kind = "video"
-                else:
-                    continue
-                rel = p.resolve().relative_to(self.project_root).as_posix()
-                candidates.append({"path": rel, "kind": kind})
+                if not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(base):
+                    yield path
+
+    def calibration_file(self, relative: str) -> Path:
+        for path in self._calibration_files():
+            if path.relative_to(self.project_root).as_posix() == relative:
+                return path
+        raise FileNotFoundError("未找到可用的标定素材")
+
+    def list_calibration_sources(self) -> list[dict[str, str]]:
+        candidates = [
+            {
+                "path": path.relative_to(self.project_root).as_posix(),
+                "kind": "image" if path.suffix.lower() in IMAGE_EXTENSIONS else "video",
+            }
+            for path in self._calibration_files()
+        ]
         # 若存在实机抓拍的 private/calibration_frame.jpg，置顶方便默认自动加载
         candidates.sort(key=lambda item: (0 if item["path"] == "private/calibration_frame.jpg" else 1, item["path"]))
         return candidates
@@ -1152,16 +1180,15 @@ class ReviewRequestHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
-        frame_index = max(0, int(body.get("frame_index") or 0))
         rel_path_raw = str(body.get("path") or "").strip()
         data_b64 = str(body.get("data_base64") or "").strip()
         filename = str(body.get("filename") or "").strip()
 
         try:
+            frame_index = _frame_index(body.get("frame_index", 0))
             if rel_path_raw:
-                safe_rel = ensure_relative_path(rel_path_raw, self.server.project_root)
-                abs_file = (self.server.project_root / safe_rel).resolve()
-                abs_file.relative_to(self.server.project_root)
+                safe_rel = _web_relative_path(rel_path_raw)
+                abs_file = self.server.calibration_file(safe_rel)
                 frame_bgr, source_type = extract_reference_frame_from_path(abs_file, frame_index=frame_index)
                 source_name = safe_rel
             elif data_b64:

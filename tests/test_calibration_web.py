@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 import yaml
 
+from petvision import review_web
 from petvision.config import PetVisionConfig
 from petvision.detector import BaseDetector, Detection, YoloxOnnxDetector
 from petvision.review_web import create_review_server
@@ -137,6 +138,11 @@ def test_calibration_web_image_video_polygon_save_and_preview(tmp_path: Path) ->
             assert "data/sample_assets/frame.jpg" in paths
             assert "data/sample_assets/sample.mp4" in paths
             assert sources_payload["default_source"] is None
+
+        for value in (-1, 2**31, True, 1.5, "1.0", None, []):
+            with pytest.raises(urllib.error.HTTPError) as err:
+                _post_json(f"{base}/api/calibration/load-frame", {"path": img_path.relative_to(tmp_path).as_posix(), "frame_index": value})
+            assert err.value.code == 400
 
         # 2b. 当 private/calibration_frame.jpg 存在时，自动置顶并返回 default_source
         private_dir = tmp_path / "private"
@@ -291,3 +297,73 @@ def test_calibration_preview_detect_with_real_yolox_model(tmp_path: Path) -> Non
         server.shutdown()
         server.server_close()
         t.join(timeout=3)
+
+
+def test_calibration_directory_boundaries(tmp_path: Path) -> None:
+    store = EventStore(tmp_path, "data/petvision.db", "data/events.jsonl")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "frame.jpg").touch()
+    (tmp_path / "data" / "sample_assets").symlink_to(other)
+    private = tmp_path / "private"
+    private.symlink_to(other)
+    with create_review_server(store, "data/clips", port=0) as server:
+        assert server.list_calibration_sources() == []
+        with pytest.raises(ValueError):
+            review_web.validate_private_config_target(tmp_path, "private/zone.yml")
+        private.unlink()
+        nested = private / "相机 1"
+        nested.mkdir(parents=True)
+        frame = nested / "frame.JPG"
+        frame.touch()
+        (private / "linked.jpg").symlink_to(other / "frame.jpg")
+        (private / "alias").symlink_to(other)
+        assert server.list_calibration_sources() == [{"path": "private/相机 1/frame.JPG", "kind": "image"}]
+        assert server.calibration_file("private/相机 1/frame.JPG") == frame
+        for name in ("other/frame.jpg", "private/linked.jpg", "private/alias/frame.jpg", "private/missing.jpg"):
+            with pytest.raises(FileNotFoundError):
+                server.calibration_file(name)
+        for name in (str(frame), "../other", r"private\..\other", "C:/frame.jpg", "private/a\x00.jpg"):
+            with pytest.raises(ValueError):
+                review_web._web_relative_path(name)
+        config = nested / "custom.yml"
+        config.write_text("source: {sample_fps: 3}\n")
+        (private / "copy.yml").hardlink_to(config)
+        for target in ("private/alias/config.yml", "private/copy.yml", "private/config.txt"):
+            with pytest.raises(ValueError):
+                review_web.validate_private_config_target(tmp_path, target)
+        (private / "copy.yml").unlink()
+        server.save_zone_to_private_config("bowl", [(0, 0), (1, 0), (1, 1)], "private/相机 1/custom.yml")
+        assert yaml.safe_load(config.read_text())["source"] == {"sample_fps": 3}
+
+
+def test_upload_ffmpeg_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def run(cmd, **kwargs):
+        path = Path(cmd[cmd.index("-i") + 1])
+        assert path.is_absolute() and path.name == "input.mkv"
+        assert path.read_bytes() == b"video"
+        assert cmd[cmd.index("-protocol_whitelist") + 1] == "file"
+        assert cmd[cmd.index("-vf") + 1] == r"select=gte(n\,3)"
+        assert not kwargs.get("shell")
+        calls.append(path)
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"")
+
+    monkeypatch.setattr(review_web.shutil, "which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(review_web.subprocess, "run", run)
+    empty_capture = cv2.VideoCapture()
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _: empty_capture)
+    with pytest.raises(ValueError, match="不支持"):
+        review_web.extract_reference_frame_from_bytes("invalid.txt", b"video")
+    with pytest.raises(ValueError, match="无法从视频"):
+        review_web.extract_reference_frame_from_bytes("folder/家庭 录像.MKV", b"video", 3)
+    assert len(calls) == 1 and not calls[0].exists()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="缺少 FFmpeg")
+def test_ffmpeg_frame_selection(tmp_path: Path) -> None:
+    video = tmp_path / "sample video.mp4"
+    _make_sample_video(video)
+    frame = review_web._extract_first_frame_ffmpeg(video, 2)
+    assert frame is not None and frame.shape == (240, 320, 3)
