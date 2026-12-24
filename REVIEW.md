@@ -34,7 +34,7 @@ server = create_review_server(store, "data/clips", port=0, review_feed=snapshot,
                               sample_root="data/review_samples")
 ```
 
-- events 按 event_id 查找附加元数据。事件时间、物种、区域、clip_path 沿用事件表，feed 不覆盖原物种或复核字段。传 C 的原始 behavior、version、evidence、visibility。无有效校准请传 calibrated=False 或直接输出 unknown。不要把离线物种候选写入原事件。迟写仍用 original，可带 detected_at 和 written_at。事后重跑另存，不覆盖原 ID，origin=rerun 或 rerun=True 不计日报或原始检出。保证批次元数据稳定，B 不归档外部预测。
+- events 按 event_id 查找附加元数据。事件时间、物种、区域、clip_path 沿用事件表，feed 不覆盖原物种或复核字段。传 C 的原始 behavior、version、evidence、visibility。无有效食盆点时传 calibrated=False，保留分析器按移动轨迹给出的 passing。没有足够证据时传 unknown。复核台只将明确未校准却传入 eating 的矛盾记录按未判定展示和评估，不改写原始存储。不要把离线物种候选写入原事件。迟写仍用 original，可带 detected_at 和 written_at。事后重跑另存，不覆盖原 ID，origin=rerun 或 rerun=True 不计日报或原始检出。保证批次元数据稳定，B 不归档外部预测。
 - clip.status 为 pending/generating、ready、interrupted、missing、expired。附 strategy、reason、fallback_reason、expires_at 和时段。证据未全部覆盖时提示谨慎复核。C 的覆盖率按其独立人工动作定义另算。缺文件仅改变当前可播放性。事件 status 与 clip.status 各自独立。
 - coverage 的 valid/gap/unknown 分别表示已证实有效、断流和未知，未提供部分按未知。同一时刻优先 gap，其次 unknown，最后 valid。评估按 run_id、可选 zone 过滤。日报按上海自然日拆分秒数，含跨日续段，计次和行为归开始日。中断时 A 应以最后有效时间结算。
 - 每段独立样本提供不随重启变化的批次统一 expires_at、实际有效 valid 数组、缺失原因和计划范围。A 清理录像后仍保留计划与有效时段，已保存的观察包含标注时的有效范围。抽样回放仅限清单内单链接 MP4，按请求和分块时刻检查到期。禁止把抽样文件或副本放进其他可回看目录。B 不清理录像，不能撤回到期前已下载的内容。测试可注入返回带时区 datetime 的 review_clock。

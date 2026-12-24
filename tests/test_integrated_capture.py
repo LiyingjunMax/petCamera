@@ -617,3 +617,141 @@ def test_evaluation_while_capturing(tmp_path):
         run()
     db.save(("checkpoint", "test", None))
     assert run()["metrics"]["detected"]["ratio"] is None
+
+
+@pytest.mark.parametrize(
+    "behavior,label,observed",
+    [
+        ("passing", "路过", "路过"),
+        ("unknown", "未判定", "停留"),
+        ("eating", "进食", "进食"),
+    ],
+)
+def test_calibration_across_review(tmp_path, monkeypatch, behavior, label, observed):
+    """One full synthetic visit, followed by an independent sample annotation."""
+    from petvision.behavior import BehaviorAnalyzer
+    from petvision.capture_feed import snapshot
+
+    cfg = config(tmp_path)
+    calibrated = behavior == "eating"
+    if not calibrated:
+        cfg.zone.bowl_center = None
+    db = Records(EventStore(tmp_path))
+    batch = plan(db, 1767225600, cfg.zone.name)
+    sample_key = batch["batch_id"] + "-00"
+    origin = epoch(db.get("sample", sample_key)["started_at"])
+    t = [0.0]
+    raw = {}
+    summary = BehaviorAnalyzer.summary
+
+    def record(self, *args, **kwargs):
+        result = summary(self, *args, **kwargs)
+        raw[result["event_id"]] = json.loads(json.dumps(result))
+        return result
+
+    monkeypatch.setattr(BehaviorAnalyzer, "summary", record)
+
+    class Camera:
+        def read(self):
+            t[0] = round(t[0] + 0.1, 1)
+            return True, frame(
+                calibrated and 5.1 < t[0] < 9.1 and round(t[0] * 10) % 10 >= 5
+            )
+
+        def isOpened(self):
+            return True
+
+        def get(self, *args):
+            return 0
+
+        def release(self):
+            pass
+
+    def hits(image, timestamp_s):
+        if not 4.1 <= timestamp_s <= 10.1:
+            return []
+        x = 0.15 + 0.05 * (timestamp_s - 4.1) if behavior == "passing" else 0.35
+        return [Detection("cat", 0.9, (0, 0, 0, 0), (x, 0.1, x + 0.35, 0.9))]
+
+    pipe = PetVisionPipeline(
+        cfg,
+        store=db.store,
+        detector=SimpleNamespace(detect=hits),
+        capture_factory=lambda *args: Camera(),
+        clock=lambda: t[0],
+        max_runtime_s=21,
+    )
+    pipe.reader._now_iso_tz = lambda: iso(origin + t[0])
+    cap = Capture(pipe, db, "fixture", wall=lambda: origin + t[0], clock=lambda: t[0])
+    cap.run()
+    (event,) = db.store.list_events()
+    key = event.event_id
+    assert event.status == "completed" and event.duration_s == 6
+    assert raw[key]["behavior"] == behavior
+    stored = db.get("prediction", key)
+    assert stored == dict(raw[key], calibrated=calibrated)
+    assert bool(stored["evidence"]) == calibrated
+    day = datetime.fromtimestamp(origin, SH).date().isoformat()
+    board = Review(
+        EventStore(tmp_path),
+        pipe.clip_recorder.clips_abs_dir,
+        lambda: snapshot(db, origin + 100),
+        lambda: datetime.fromtimestamp(origin + 100, SH),
+    )
+    report = board.report(day)
+    (detail,) = report["events"]
+    assert (detail["event_id"], detail["behavior"], detail["prediction"]) == (
+        key,
+        behavior,
+        label,
+    )
+    counts = report["summary"]["cat"]
+    assert (
+        counts["count"],
+        counts["pending"],
+        counts["suspected"],
+        counts["confirmed"],
+    ) == (1, 1, int(calibrated), 0)
+    board.annotate(
+        sample_key,
+        dict(
+            result="visits",
+            revision=0,
+            visits=[
+                dict(
+                    zone=cfg.zone.name,
+                    species="cat",
+                    behavior=observed,
+                    started_at=iso(origin + 4.1),
+                    ended_at=iso(origin + 10.1),
+                    complete=True,
+                )
+            ],
+        ),
+    )
+    (comparison,) = board.samples()["samples"][0]["comparison"]
+    assert (comparison["event_id"], comparison["prediction"]) == (key, label)
+    scope = dict(
+        run_id=stored["run_id"], zone=cfg.zone.name, version=VERSION, split="holdout"
+    )
+    data = board.evaluation_input(**scope)
+    (row,) = data["events"]
+    assert (row["event_id"], row["behavior"], row["evidence"]) == (
+        key,
+        behavior,
+        stored["evidence"],
+    )
+    metrics = evaluate(**data)["metrics"]
+    for field in ("detected", "species", "behavior"):
+        metric = metrics[field]
+        n = int(field != "behavior" or behavior != "unknown")
+        assert (metric["yes"], metric["denominator"], metric["unknown"]) == (
+            n,
+            n,
+            1 - n,
+        )
+        assert metric["ratio"] == (1 if n else None)
+    board.review(key, {"review_label": "路过"})
+    assert board.report(day)["summary"]["cat"]["suspected"] == 0
+    assert board.evaluation_input(**scope) == data
+    assert db.get("prediction", key) == stored
